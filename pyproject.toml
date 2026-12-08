@@ -70,6 +70,9 @@ include = [
 ]
 
 [tool.pytest.ini_options]
+# src on the path without an install, so assertion-guard collects the merge base
+# against its own source in a separate worktree. CI's install still works alongside.
+pythonpath = ["src"]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 # MCP SDK v2 renamed protocol fields to snake_case and FastMCP 4 keeps the old
