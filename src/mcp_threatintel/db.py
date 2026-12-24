@@ -32,6 +32,7 @@ def init_db(path: str) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     migrate_feed_sync(conn)
     migrate_ioc_timestamps(conn)
+    migrate_indicators(conn)
     return conn
 
 
@@ -211,6 +212,11 @@ def upsert_pulse(conn: sqlite3.Connection, pulse: dict) -> None:
     )
 
 
+def clear_pulse_indicators(conn: sqlite3.Connection, pulse_id: str) -> None:
+    """Forget a pulse's indicators, before storing its current set."""
+    conn.execute("DELETE FROM pulse_indicators WHERE pulse_id = ?", (pulse_id,))
+
+
 def upsert_pulse_indicator(conn: sqlite3.Connection, pulse_id: str, indicator: str, ioc_type: str) -> None:
     """Insert a pulse indicator (ignore duplicates)."""
     conn.execute(
@@ -359,12 +365,11 @@ def rebuild_fts(conn: sqlite3.Connection) -> None:
 def lookup_indicator(conn: sqlite3.Connection, indicator: str) -> list[dict]:
     """Look up an indicator across all sources.
 
-    The text as given is tried too, because rows cached before 0.4.0 were not
-    normalised. A bare IP also matches its ``ip:port`` entries.
+    A bare IP also matches its ``ip:port`` entries.
     """
     normalized = normalize_indicator(indicator)
     rows = conn.execute(
-        "SELECT * FROM iocs WHERE indicator IN (?, ?)", (normalized, indicator)
+        "SELECT * FROM iocs WHERE indicator = ?", (normalized,)
     ).fetchall()
     prefix = ip_port_prefix(normalized)
     if prefix:
@@ -605,6 +610,42 @@ def migrate_ioc_timestamps(conn: sqlite3.Connection, batch: int = 2000) -> int:
             conn.commit()
     conn.commit()
     return changed
+
+
+def migrate_indicators(conn: sqlite3.Connection) -> int:
+    """Normalise indicators cached before 0.4.0. Runs once per cache.
+
+    ``PRAGMA user_version`` marks it done, because this reads every row. Two
+    rows that become the same indicator are merged, keeping the widest dates.
+    Pulse indicators are not touched: the next OTX poll replaces them.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+        return 0
+    changed = [
+        (row["id"], normalized)
+        for row in conn.execute("SELECT id, indicator FROM iocs")
+        if (normalized := normalize_indicator(row["indicator"])) != row["indicator"]
+    ]
+    for row_id, normalized in changed:
+        updated = conn.execute(
+            "UPDATE OR IGNORE iocs SET indicator = ? WHERE id = ?", (normalized, row_id)
+        )
+        if updated.rowcount:
+            continue
+        conn.execute(
+            """UPDATE iocs SET
+                 first_seen = MIN(COALESCE(iocs.first_seen, old.first_seen),
+                                  COALESCE(old.first_seen, iocs.first_seen)),
+                 last_seen = MAX(COALESCE(iocs.last_seen, old.last_seen),
+                                 COALESCE(old.last_seen, iocs.last_seen))
+               FROM (SELECT * FROM iocs WHERE id = ?) AS old
+               WHERE iocs.indicator = ? AND iocs.source = old.source""",
+            (row_id, normalized),
+        )
+        conn.execute("DELETE FROM iocs WHERE id = ?", (row_id,))
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    return len(changed)
 
 
 def _now() -> str:

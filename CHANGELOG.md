@@ -51,6 +51,7 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 - `lookup_ioc` missed ThreatFox C2 servers when given a bare IP, because they
   are cached as `ip:port`. It also missed on letter case, surrounding spaces and
   defanged input such as `evil[.]example`. All of these now match.
+  Indicators already in the cache are normalised once, on the first start.
 - A feed that refused the query with HTTP 200, for example over a rejected
   abuse.ch key, was recorded as a good sync with no records. It is now an error.
 - After one failed OTX poll, pulses published since the last good poll were

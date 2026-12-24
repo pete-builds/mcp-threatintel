@@ -5,6 +5,7 @@ Drives the real poll functions with only the HTTP transport replaced.
 
 import asyncio
 import sqlite3
+from json import dumps
 
 import httpx
 import pytest
@@ -50,7 +51,7 @@ def upstream(monkeypatch):
 
 
 def _reply(json, code=200):
-    return lambda request: httpx.Response(code, json=json)
+    return lambda request: httpx.Response(code, content=dumps(json))
 
 
 def _sync(conn, source):
@@ -85,11 +86,31 @@ def test_lookup_does_not_match_a_neighbour(conn, upstream, query):
     assert db.lookup_indicator(conn, query) == []
 
 
-def test_rows_cached_before_normalisation_still_match(conn):
-    conn.execute(
-        "INSERT INTO iocs (indicator, type, source) VALUES ('OLD.example', 'domain', 'x')"
+def test_an_older_cache_is_normalised_once(tmp_path):
+    path = str(tmp_path / "old.db")
+    conn = db.init_db(path)
+    conn.execute("PRAGMA user_version = 0")
+    rows = [
+        ("Old.example", "a", "2026-01-01T00:00:00+00:00", "2026-01-05T00:00:00+00:00"),
+        ("old.example", "a", "2026-01-02T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
+        ("OLD.example", "b", None, None),
+        ("https://x.example/Path", "a", None, None),
+    ]
+    conn.executemany(
+        "INSERT INTO iocs (indicator, type, source, first_seen, last_seen)"
+        " VALUES (?, 'domain', ?, ?, ?)", rows,
     )
-    assert len(db.lookup_indicator(conn, "OLD.example")) == 1
+    conn.commit()
+    conn.close()
+
+    conn = db.init_db(path)
+    found = {r["source"]: r for r in db.lookup_indicator(conn, "OLD.example")}
+    assert set(found) == {"a", "b"}
+    assert conn.execute("SELECT COUNT(*) FROM iocs").fetchone()[0] == 3
+    assert found["a"]["first_seen"].startswith("2026-01-01")
+    assert found["a"]["last_seen"].startswith("2026-01-05")
+    assert db.migrate_indicators(conn) == 0
+    conn.close()
 
 
 def test_ip_lookup_uses_the_index(conn):
@@ -249,21 +270,28 @@ def test_a_page_that_always_fails_does_not_hide_new_pulses(conn, upstream):
 def test_otx_pulse_revisions_reach_the_cache(conn, upstream):
     upstream["handler"] = _reply({"results": [_pulse(1)], "next": None})
     asyncio.run(poller.poll_otx(conn))
-    revised = {**_pulse(1), "adversary": "APT-SYNTHETIC", "attack_ids": [{"id": "T1059"}]}
+    revised = {
+        **_pulse(1), "adversary": "APT-SYNTHETIC", "attack_ids": [{"id": "T1059"}],
+        "indicators": [{"indicator": "kept.example", "type": "domain"}],
+    }
     upstream["handler"] = _reply({"results": [revised], "next": None})
     asyncio.run(poller.poll_otx(conn))
     row = conn.execute("SELECT adversary, attack_ids FROM pulses").fetchone()
     assert tuple(row) == ("APT-SYNTHETIC", '["T1059"]')
+    # A withdrawn indicator is no longer listed.
+    assert db.lookup_indicator_in_pulses(conn, "p1.example") == []
+    assert len(db.lookup_indicator_in_pulses(conn, "kept.example")) == 1
 
 
 def test_one_malformed_pulse_does_not_block_the_feed(conn, upstream):
-    bad = [{**_pulse(1), "name": None}, {"name": "no id"}, "not a pulse", {**_pulse(4), "adversary": ["x"]}]
+    bad = [{**_pulse(1), "name": None}, {"name": "no id"}, "not a pulse", {**_pulse(4), "adversary": ["x"]},
+           {**_pulse(5), "indicators": [{"indicator": "\ud83d", "type": "domain"}]}]
     odd = {**_pulse(2), "attack_ids": None, "indicators": None}
     upstream["handler"] = _reply({"results": [*bad, odd, _pulse(3)], "next": None})
     asyncio.run(poller.poll_otx(conn))
     row = _sync(conn, "otx")
     assert (row["status"], row["records_total"]) == ("partial", 2)
-    assert "4 malformed" in row["error_message"] and row["last_success"]
+    assert "5 malformed" in row["error_message"] and row["last_success"]
 
 
 # --- KEV ------------------------------------------------------------------

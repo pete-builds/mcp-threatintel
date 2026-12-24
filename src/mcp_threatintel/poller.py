@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, get_last_success, get_resume_point, set_resume_point, prune_vulnerabilities
+from mcp_threatintel.db import init_db, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, get_last_success, get_resume_point, set_resume_point, clear_pulse_indicators, prune_vulnerabilities
 
 load_dotenv()
 
@@ -169,20 +169,30 @@ async def poll_otx(conn):
 
 
 def _store_pulse(conn, client, pulse) -> bool:
-    """Store one pulse. A malformed one is skipped so it cannot block the feed."""
+    """Store one pulse, whole or not at all.
+
+    A malformed one is skipped so it cannot block the feed.
+    """
+    conn.execute("SAVEPOINT pulse")
     try:
         shaped = client.shape_pulse(pulse)
         indicators = client.shape_indicators(pulse["id"], pulse.get("indicators") or [])
         upsert_pulse(conn, shaped)
+        # The author may have withdrawn an indicator since the last read.
+        clear_pulse_indicators(conn, pulse["id"])
         for pulse_id, indicator, ioc_type in indicators:
             upsert_pulse_indicator(conn, pulse_id, indicator, ioc_type)
     except (
-        AttributeError, KeyError, TypeError,
+        # ValueError covers text that is not valid Unicode.
+        AttributeError, KeyError, TypeError, ValueError, OverflowError,
         # Bad values only. OperationalError (locked, disk full) must propagate.
         sqlite3.IntegrityError, sqlite3.InterfaceError, sqlite3.ProgrammingError,
     ) as e:
         logger.warning("otx: skipped a malformed pulse: %s", type(e).__name__)
+        conn.execute("ROLLBACK TO pulse")
         return False
+    finally:
+        conn.execute("RELEASE pulse")
     return True
 
 
