@@ -4,10 +4,10 @@ Build for trust, not tool count. Each step ships alone, and none starts until th
 
 ## 0.4.0: safe by default
 
-Pull requests #61 and #62, then a release.
+Pull requests #61, #62 and #64, then a release.
 
 - No tool accepts a password, and no response contains an exposed value.
-- A failed lookup or feed never reads as clean.
+- A failed live lookup never reads as clean, and a failed feed is never recorded as a good sync. `lookup_ioc` itself does not report feed state until 0.5.0.
 - `docker compose up` serves loopback only and refuses to start without a token.
 - The published Compose tag matches the image that has these properties.
 
@@ -15,13 +15,15 @@ Pull requests #61 and #62, then a release.
 
 [Decision 0001](decisions/0001-evidence-contract.md), applied to the tools that exist now.
 
-- Every tool returns the envelope, checked by one schema test over the live tool list.
+- Every indicator lookup returns the envelope, and every other tool its shared fields, checked by one schema test over the live tool list.
 - Each status has a test that produces it, including one feed failed while the rest are current.
-- The same cache and query give the same bytes, apart from timestamps.
+- The same cache, query and clock give the same bytes.
 - `get_evidence` returns the record behind an `evidence_id`.
 - `search_darkweb` is removed, because it cannot work.
-- Bounds on every numeric argument, and a lock in the client rate limiter.
-- The container turns unhealthy when no feed has synced for 24 hours.
+- Bounds on every numeric argument, a lock in the client rate limiter, and `days` and `source` applied to every part of `search_threats`.
+- `raw_json` is JSON, and the release workflow creates a GitHub Release.
+- URLhaus and MalwareBazaar report `partial` when a full window means records may be missing.
+- The server container turns unhealthy when no feed has synced for 24 hours.
 
 The evaluation set starts here, not at the end. It holds synthetic labelled fixtures for known, unknown, stale, conflicting and injected records, and runs in CI. Results are reported as counts on those fixtures, never as real-world accuracy.
 
@@ -38,12 +40,12 @@ EPSS first, then NVD.
 
 - `enrich_indicators` takes up to 100 indicators in one call and reports a failure per item.
 - `correlate_indicators` returns only links present in the data: a shared pulse, malware family or host. Each link cites its `evidence_id`.
-- RDAP adds domain age and ATT&CK adds technique names, if 0.6.0 shows they are needed.
+- RDAP adds domain age and ATT&CK adds technique names, each only if an evaluation case needs it to reach the right answer.
 - A single `investigate_ioc` tool is not planned. The calling agent composes these, and the server stays predictable.
 
 ## Later: other servers
 
-`mcp-unifi`, `it-ops-mcp` and `claude-research-agent` connect through the agent, not through code. The output of one is the input of another: a list of remote IPs goes into `enrich_indicators`. No server imports or calls another. The first example is a documented workflow with a synthetic traffic log.
+`mcp-unifi` and `claude-research-agent` connect through the agent, not through code. The output of one is the input of another: a list of remote IPs goes into `enrich_indicators`. No server imports or calls another. The first example is a documented workflow with a synthetic traffic log.
 
 ## Not planned
 

@@ -4,7 +4,7 @@ Baseline: commit `291c097`. 93 tests passed, 1 skipped, 54% line coverage, lint 
 
 ## Architecture
 
-Two processes share one SQLite file. The poller writes six feeds every hour: URLhaus, MalwareBazaar, ThreatFox, Feodo, OTX and CISA KEV. The MCP server reads that file, and calls LeakCheck, HIBP and Ahmia live. A deployed cache holds about 1.1 million indicators. An indexed lookup handles that size, so nothing here justifies leaving SQLite.
+Two processes share one SQLite file. The poller writes six feeds every hour: URLhaus, MalwareBazaar, ThreatFox, Feodo, OTX and CISA KEV. The MCP server reads that file, and calls LeakCheck, HIBP and Ahmia live. An indexed lookup averaged 0.04 ms on a synthetic cache of 1.1 million indicators, so nothing here justifies leaving SQLite.
 
 The split is sound. The weak part is the answer: a response cannot say whether "no match" means the feeds are current and silent, or the feeds are broken.
 
@@ -23,20 +23,26 @@ Severity is a judgment about this project, not a CVSS score. "Reproduced" means 
 | 7 | Medium | Breach results returned hashes whole and part of each password | Reproduced; 4 of 5 characters of a short password | Fixed, #61 |
 | 8 | Medium | Looked-up addresses were logged, by this code and by `httpx` | Reproduced | Fixed, #61 |
 | 9 | Medium | Compose published on every interface; the poller held every secret | `docker-compose.yml` | Fixed, #61 |
-| 10 | Medium | KEV revisions and withdrawals never reached the cache | Reproduced; a live cache held 3 more CVEs than the catalog | Fixed, #62 |
-| 11 | Medium | A crafted address could reach a different HIBP endpoint, with the API key | Reproduced | Fixed, #61 |
-| 12 | Medium | An old indicator looks the same as a current one; nothing expires | `lookup_ioc` | Open, evidence contract |
+| 10 | Medium | KEV revisions and withdrawals never reached the cache | Reproduced; a populated cache held 3 more CVEs than the catalog | Fixed, #62 |
+| 11 | Medium | A crafted address could reach a different HIBP endpoint, with the API key | Reproduced | Fixed, #61; the `..` case in #64 |
+| 12 | Medium | An old indicator is not marked stale; nothing expires. The caller must read `last_seen` | `lookup_ioc` | Open, evidence contract |
 | 13 | Medium | Feed text reaches the model unmarked | Pulse names, descriptions, tags | Partly: server instructions, #61. Rest in the contract |
 | 14 | Medium | `search_darkweb` cannot work: Ahmia needs a form token, and its `robots.txt` disallows `/search/`. `get_feed_status` still says `ahmia_available: true` | `clients/ahmia.py` | Open, remove the tool |
-| 15 | Low | `search_threats(days=…)` filters indicators but not pulses or CVEs | `server.py` | Open |
+| 15 | Low | `search_threats` applies `days` and `source` to indicators but not to pulses or CVEs | `server.py` | Open |
 | 16 | Low | No upper or lower bounds on `days`, `hours` or `max_results`; no inbound rate limit | `server.py` | Open |
 | 17 | Low | The client rate limiter has no lock, so parallel calls can exceed a provider's limit | `clients/base.py` | Open |
 | 18 | Low | One shared token: no per-client identity, scopes or audit trail | `build_auth_provider` | Accepted for a single operator |
 | 19 | Low | The container reports healthy when every feed is failing | `healthcheck.py` | Open |
-| 20 | Low | `raw_json` holds a Python `repr`, not JSON | `str(record)` | Open |
+| 20 | Low | `raw_json` for abuse.ch and KEV holds a Python `repr`, not JSON | `str(record)` | Open |
 | 21 | Low | The release workflow publishes an image but no GitHub Release, so the page shows v0.2.0 as latest | `release.yml` | Open |
+| 22 | High | A domain or IP serving a listed URL came back empty | Reproduced | Fixed, #64 |
+| 23 | Medium | A LeakCheck refusal sent as HTTP 200 read as nothing found | Reproduced | Fixed, #64 |
+| 24 | Medium | Feeds are read in fixed windows: 1,000 URLs, 100 samples, 1 day. Overflow or an outage left a gap marked `ok` | `poller.py` | ThreatFox fixed, #64. URLhaus and MalwareBazaar open |
+| 25 | Low | The poller container always showed as unhealthy | It inherited the server's healthcheck | Fixed, #64 |
 
-### Corrections to the handoff
+Findings 22 to 25 came from an independent review of this document.
+
+### Corrections to earlier assumptions
 
 - **The Compose tag is not a stale reference.** `release.yml` bumps it on each tag. 0.3.0 is the newest image that exists. The fix is to release, not to edit the line.
 - **The README was wrong, not the Compose file.** It claimed host networking. Compose uses a bridge network.
