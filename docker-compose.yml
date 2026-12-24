@@ -14,7 +14,7 @@ services:
     <<: *hardening
     # Pull the published image by default. To build locally instead, comment
     # out `image:` and uncomment `build: .`. The poller below shares this image.
-    image: ghcr.io/pete-builds/mcp-threatintel:0.4.2
+    image: ghcr.io/pete-builds/mcp-threatintel:0.5.0
     # build: .
     container_name: mcp-threatintel
     restart: unless-stopped
@@ -45,7 +45,7 @@ services:
     <<: *hardening
     # Shares the same published image as mcp-threatintel above (built once from
     # this repo). To build locally instead, comment out `image:` / uncomment `build: .`.
-    image: ghcr.io/pete-builds/mcp-threatintel:0.4.2
+    image: ghcr.io/pete-builds/mcp-threatintel:0.5.0
     # build: .
     container_name: threatintel-poller
     restart: unless-stopped
@@ -61,9 +61,14 @@ services:
       - threatintel-data:/data
     networks:
       - threatintel-net
-    # The image's healthcheck probes the server's port, and the poller has none.
+    # Unhealthy when no feed has synced for 24 hours. The first run on a large
+    # cache from an older version can take a few minutes.
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-m", "mcp_threatintel.poller_health"]
+      interval: 5m
+      timeout: 10s
+      retries: 3
+      start_period: 15m
     entrypoint: ["mcp-threatintel-poller", "--loop", "--interval", "3600"]
 
 volumes:

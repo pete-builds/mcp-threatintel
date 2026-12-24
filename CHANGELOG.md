@@ -4,7 +4,10 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
-## Unreleased
+## 0.5.0 (2026-12-24)
+
+Upgrade both containers together: `docker compose pull && docker compose up -d`.
+The poller prepares older rows for `get_evidence` on its first run.
 
 ### Changed
 
