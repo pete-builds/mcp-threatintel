@@ -35,6 +35,7 @@ def init_db(path: str) -> sqlite3.Connection:
     # Adding a column does not read the rows. Filling it does: the poller's job.
     _add_columns(conn, "iocs", "evidence_id TEXT", "retrieved_at TEXT")
     _add_columns(conn, "pulses", "retrieved_at TEXT")
+    _add_columns(conn, "feed_sync", "last_gap TEXT")
     _add_columns(conn, "pulse_indicators", "evidence_id TEXT")
     conn.commit()
     return conn
@@ -203,7 +204,8 @@ CREATE TABLE IF NOT EXISTS feed_sync (
     error_message TEXT,
     last_success TEXT,
     resume_page INTEGER,
-    window_start TEXT
+    window_start TEXT,
+    last_gap TEXT
 );
 """
 
@@ -377,14 +379,15 @@ def get_last_success(conn: sqlite3.Connection, source: str) -> str:
     return (row["last_success"] if row else None) or ""
 
 
-def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None) -> None:
+def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None, gap: bool = False) -> None:
     """Record one sync attempt for a feed.
 
     ``last_sync`` is the last attempt. ``last_success`` moves only when the feed
     was read, so a failure cannot hide the gap it leaves. Pass ``started`` when
     the value is used as a cursor: records published during the poll are then
     picked up by the next one. ``complete`` says whether the whole feed was read,
-    and defaults to any status but "error".
+    and defaults to any status but "error". ``gap`` says that records were
+    published and can no longer be read. No later sync brings them back.
     """
     if source == "otx":
         total = conn.execute("SELECT COUNT(*) FROM pulses").fetchone()[0]
@@ -398,17 +401,18 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
     success = (started or now) if complete else None
     conn.execute(
         """INSERT INTO feed_sync (source, last_sync, records_added, records_total,
-             status, error_message, last_success)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+             status, error_message, last_success, last_gap)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(source) DO UPDATE SET
              last_sync = excluded.last_sync,
              records_added = excluded.records_added,
              records_total = excluded.records_total,
              status = excluded.status,
              error_message = excluded.error_message,
-             last_success = COALESCE(excluded.last_success, last_success)
+             last_success = COALESCE(excluded.last_success, last_success),
+             last_gap = COALESCE(excluded.last_gap, last_gap)
         """,
-        (source, now, records_added, total, status, error, success),
+        (source, now, records_added, total, status, error, success, now if gap else None),
     )
     conn.commit()
 

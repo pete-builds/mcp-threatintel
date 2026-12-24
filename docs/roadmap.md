@@ -23,7 +23,7 @@ Pull requests #61, #62 and #64, then a release.
 - Bounds on every numeric argument, a lock in the client rate limiter, and `days` and `source` applied to every part of `search_threats`.
 - `raw_json` is JSON.
 - URLhaus and MalwareBazaar report `partial` when a full window means records may be missing.
-- The server container turns unhealthy when no feed has synced for 24 hours.
+- The poller container turns unhealthy when no feed has synced for 24 hours. The first plan put this on the server, but then a dead poller would roll back every server upgrade, including the one that repairs it.
 
 The evaluation set starts here, not at the end. It holds synthetic labelled fixtures for known, unknown, stale, conflicting and injected records, and runs in CI. Results are reported as counts on those fixtures, never as real-world accuracy.
 

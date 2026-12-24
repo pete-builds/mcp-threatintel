@@ -65,7 +65,7 @@ These statuses are for indicator lookups only. A KEV entry is not "suspicious", 
 
 ### Source states
 
-`current`, `partial` (the last read missed records), `out_of_date` (no good sync for 24 hours), `failed` (the last attempt failed), `never_synced` and `not_configured`. Only `current` supports `no_known_match`. A feed that failed once is `failed` even if it worked an hour earlier: the strict reading errs towards "not sure".
+`current`, `partial` (the last read missed records, or an earlier one did in the last 30 days), `out_of_date` (no good sync for 24 hours), `failed` (the last attempt failed), `never_synced` and `not_configured`. Only `current` supports `no_known_match`. A feed that failed once is `failed` even if it worked an hour earlier: the strict reading errs towards "not sure".
 
 ### Added while building it
 

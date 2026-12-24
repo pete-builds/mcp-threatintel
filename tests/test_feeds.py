@@ -5,14 +5,17 @@ Drives the real poll functions with only the HTTP transport replaced.
 
 import asyncio
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from json import dumps, loads
 
 import httpx
 import pytest
 
-from mcp_threatintel import db, poller
+from mcp_threatintel import db, poller, poller_health
 from mcp_threatintel.clients import otx
+from mcp_threatintel.clients.base import BaseClient
+from mcp_threatintel.evidence import coverage
 from mcp_threatintel.indicators import normalize_indicator
 
 THREATFOX_ROWS = [
@@ -214,6 +217,93 @@ def test_threatfox_covers_the_days_an_outage_missed(conn, upstream, gap, days):
         db.update_feed_sync(conn, "threatfox", 0, started=started)
     asyncio.run(poller.poll_threatfox(conn))
     assert loads(upstream["requests"][0].content)["days"] == days
+
+
+def _urlhaus(count, newest_age_minutes, spacing_minutes):
+    now = datetime.now(timezone.utc)
+    return _reply({"query_status": "ok", "urls": [
+        {"id": n, "url": f"http://h{n}.example/", "date_added":
+         (now - timedelta(minutes=newest_age_minutes + n * spacing_minutes)).strftime("%Y-%m-%d %H:%M:%S UTC")}
+        for n in range(count)
+    ]})
+
+
+def _bazaar(count, spacing_minutes):
+    now = datetime.now(timezone.utc)
+    return _reply({"query_status": "ok", "data": [
+        {"sha256_hash": f"{n:064x}", "md5_hash": f"{n:032x}", "sha1_hash": f"{n:040x}",
+         "first_seen": (now - timedelta(minutes=n * spacing_minutes)).strftime("%Y-%m-%d %H:%M:%S")}
+        for n in range(count)
+    ]})
+
+
+@pytest.mark.parametrize(
+    "poll,source,window,missed",
+    [
+        (poller.poll_urlhaus, "urlhaus", _urlhaus(1000, 1, 0.01), True),
+        (poller.poll_urlhaus, "urlhaus", _urlhaus(1000, 1, 1), False),  # Reaches back past the last sync.
+        (poller.poll_urlhaus, "urlhaus", _urlhaus(999, 1, 0.01), False),  # Not full.
+        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(100, 0.1), True),
+        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(34, 0.1), False),  # 102 rows, 34 records.
+    ],
+)
+def test_a_full_window_that_missed_records_is_partial(conn, upstream, poll, source, window, missed):
+    upstream["handler"] = window
+    asyncio.run(poll(conn))
+    assert _sync(conn, source)["status"] == "ok"  # The first sync has nothing to compare with.
+    hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    db.update_feed_sync(conn, source, 0, started=hour_ago)
+    asyncio.run(poll(conn))
+    row = _sync(conn, source)
+    assert (row["status"], bool(row["last_gap"])) == (("partial", True) if missed else ("ok", False))
+    assert row["last_success"] > hour_ago
+
+
+@pytest.mark.parametrize(
+    "poll,source,days,missed",
+    [
+        (poller.poll_threatfox, "threatfox", 3, False), (poller.poll_threatfox, "threatfox", 30, True),
+        (poller.poll_urlhaus, "urlhaus", 2, False), (poller.poll_urlhaus, "urlhaus", 4, True),
+    ],
+)
+def test_an_outage_longer_than_the_feed_covers_is_a_gap(conn, upstream, poll, source, days, missed):
+    upstream["handler"] = _reply({"query_status": "no_result"})
+    db.update_feed_sync(conn, source, 0, started=(datetime.now(timezone.utc) - timedelta(days=days)).isoformat())
+    asyncio.run(poll(conn))
+    assert bool(_sync(conn, source)["last_gap"]) is missed
+
+
+@pytest.mark.parametrize("age,state", [(1, "partial"), (31, "current")])
+def test_a_gap_outlives_the_next_good_sync(conn, age, state):
+    db.update_feed_sync(conn, "urlhaus", 1, gap=True)
+    db.update_feed_sync(conn, "urlhaus", 1)  # A good sync does not bring the records back.
+    then = (datetime.now(timezone.utc) - timedelta(days=age)).isoformat()
+    conn.execute("UPDATE feed_sync SET last_gap = ? WHERE last_gap IS NOT NULL", (then,))
+    feeds = {f["source"]: f for f in db.get_feed_status(conn)}
+    assert coverage(["urlhaus"], feeds, datetime.now(timezone.utc))[0]["state"] == state
+
+
+def test_calls_that_arrive_together_still_take_turns():
+    async def run():
+        client = BaseClient("https://example.com", rate_limit=0.05)
+        start = time.monotonic()
+        await asyncio.gather(*(client._rate_limit() for _ in range(4)))
+        await client.close()
+        return time.monotonic() - start
+
+    assert asyncio.run(run()) >= 0.15
+
+
+@pytest.mark.parametrize("hours,source,code", [(1, "otx", 0), (25, "otx", 1), (1, "search_index", 1), (None, "", 1)])
+def test_poller_health(tmp_path, monkeypatch, capsys, hours, source, code):
+    path = str(tmp_path / "h.db")
+    monkeypatch.setenv("DB_PATH", path)
+    assert poller_health.main() == 1  # No cache yet.
+    c = db.init_db(path)
+    if hours:
+        db.update_feed_sync(c, source, 0, started=(datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat())
+    c.close()
+    assert poller_health.main() == code
 
 
 def test_no_results_is_a_good_sync(conn, upstream):

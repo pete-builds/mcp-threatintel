@@ -13,6 +13,7 @@ class BaseClient:
         self.base_url = base_url.rstrip("/")
         self._rate_limit_delay = rate_limit
         self._last_request_time = 0.0
+        self._turn = asyncio.Lock()
         default_headers = {"User-Agent": "mcp-threatintel/1.0"}
         if headers:
             default_headers.update(headers)
@@ -23,11 +24,13 @@ class BaseClient:
         )
 
     async def _rate_limit(self):
-        now = time.monotonic()
-        elapsed = now - self._last_request_time
-        if elapsed < self._rate_limit_delay:
-            await asyncio.sleep(self._rate_limit_delay - elapsed)
-        self._last_request_time = time.monotonic()
+        # Without the lock, calls that arrive together all see the same last
+        # request, wait equally long, and then go out at once.
+        async with self._turn:
+            elapsed = time.monotonic() - self._last_request_time
+            if elapsed < self._rate_limit_delay:
+                await asyncio.sleep(self._rate_limit_delay - elapsed)
+            self._last_request_time = time.monotonic()
 
     async def get(self, path: str, params: dict | None = None) -> dict | list:
         await self._rate_limit()
