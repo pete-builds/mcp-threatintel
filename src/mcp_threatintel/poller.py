@@ -145,7 +145,6 @@ async def poll_otx(conn):
             pulses, more = await client.get_subscribed_page(page, modified_since)
             stored = sum(_store_pulse(conn, client, p) for p in pulses)
             if not stored and len(pulses) >= 10:
-                # Not a few bad records: the format itself has changed.
                 raise ValueError("no pulse on this page could be read")
             added += stored
             skipped += len(pulses) - stored
@@ -161,6 +160,12 @@ async def poll_otx(conn):
     finally:
         await client.close()
 
+    if not failure and skipped >= 10 and skipped > added:
+        # Not a few bad records: this code does not know the format. Said only
+        # after every page was read, so the readable pulses are cached.
+        failure = f"Only {added} of {added + skipped} pulses could be read"
+        if not more:
+            page = 1
     notes = [failure] if failure else []
     if more and not failure:
         notes.append(f"Read is not finished: continues at page {page} next poll")

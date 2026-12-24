@@ -83,7 +83,7 @@ class OtxClient(BaseClient):
             "adversary": p.get("adversary", ""),
             "targeted_countries": json.dumps(p.get("targeted_countries", [])),
             "malware_families": json.dumps(p.get("malware_families", [])),
-            "attack_ids": json.dumps([a.get("id", "") for a in p.get("attack_ids") or []]),
+            "attack_ids": json.dumps([_attack_id(a) for a in p.get("attack_ids") or []]),
             "raw_json": json.dumps(p),
         }
 
@@ -96,6 +96,12 @@ class OtxClient(BaseClient):
             if ioc and ioc_type:
                 results.append((pulse_id, ioc, ioc_type))
         return results
+
+
+def _attack_id(value) -> str:
+    """The technique ID. The subscribed feed sends "T1059"; a pulse's own page
+    sends an object with an ``id``."""
+    return value.get("id", "") if isinstance(value, dict) else str(value)
 
 
 def _otx_type(otx_type: str) -> str:
