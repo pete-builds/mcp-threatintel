@@ -29,6 +29,16 @@ def normalize_indicator(value: str) -> str:
         return text.rstrip(".")
 
 
+def url_prefixes(host: str) -> list[str]:
+    """The prefixes of every cached URL on ``host``, or [] if it is not a host."""
+    prefix = ip_port_prefix(host)
+    if prefix:
+        host = prefix[:-1]
+    elif not re.fullmatch(r"[^\s/:@?#]+\.[^\s/:@?#]+", host):
+        return []
+    return [f"{scheme}://{host}{end}" for scheme in ("http", "https") for end in "/:"]
+
+
 def ip_port_prefix(indicator: str) -> str | None:
     """The prefix of ``ip:port`` entries for a bare IP, or None if not an IP.
 

@@ -16,6 +16,7 @@ import logging
 import os
 import sqlite3
 import time
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 
@@ -76,11 +77,20 @@ async def poll_malwarebazaar(conn):
         update_feed_sync(conn, "malwarebazaar", 0, status="error", error=str(e))
 
 
+def _days_to_cover(conn, source: str) -> int:
+    """Days to ask for so an outage leaves no gap. ThreatFox allows 1 to 7."""
+    last = get_last_success(conn, source)
+    if not last:
+        return 7
+    gap = datetime.now(timezone.utc) - datetime.fromisoformat(last)
+    return min(max(gap.days + 1, 1), 7)
+
+
 async def poll_threatfox(conn):
     """Poll ThreatFox for recent IOCs."""
     try:
         client = ThreatFoxClient(api_key=ABUSECH_API_KEY)
-        iocs = await client.get_recent(days=1)
+        iocs = await client.get_recent(days=_days_to_cover(conn, "threatfox"))
         added = 0
         for ioc in iocs:
             upsert_ioc(conn, **ioc)
@@ -133,11 +143,12 @@ async def poll_otx(conn):
     try:
         while more and page <= last_page:
             pulses, more = await client.get_subscribed_page(page, modified_since)
-            for p in pulses:
-                if _store_pulse(conn, client, p):
-                    added += 1
-                else:
-                    skipped += 1
+            stored = sum(_store_pulse(conn, client, p) for p in pulses)
+            if not stored and len(pulses) >= 10:
+                # Not a few bad records: the format itself has changed.
+                raise ValueError("no pulse on this page could be read")
+            added += stored
+            skipped += len(pulses) - stored
             conn.commit()
             page += 1
     except Exception as e:

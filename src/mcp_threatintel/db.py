@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator
+from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator, url_prefixes
 
 
 def _configure(conn: sqlite3.Connection) -> None:
@@ -379,6 +379,24 @@ def lookup_indicator(conn: sqlite3.Connection, indicator: str) -> list[dict]:
             (prefix, prefix[:-1] + ";"),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def lookup_urls_on_host(conn: sqlite3.Connection, host: str, limit: int = 20) -> tuple[list[dict], bool]:
+    """Find listed URLs on a host, newest first, and whether more exist.
+
+    Kept apart from the host's own listings: one bad URL on a shared host does
+    not make the host malicious.
+    """
+    rows = []
+    for prefix in url_prefixes(normalize_indicator(host)):
+        # The last character is "/" or ":"; the range ends at the one after it.
+        rows += conn.execute(
+            "SELECT * FROM iocs WHERE indicator >= ? AND indicator < ?"
+            " ORDER BY last_seen DESC LIMIT ?",
+            (prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1), limit + 1),
+        ).fetchall()
+    rows.sort(key=lambda r: r["last_seen"] or "", reverse=True)
+    return [dict(r) for r in rows[:limit]], len(rows) > limit
 
 
 def lookup_indicator_in_pulses(conn: sqlite3.Connection, indicator: str) -> list[dict]:

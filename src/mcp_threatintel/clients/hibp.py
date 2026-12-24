@@ -109,6 +109,8 @@ class HibpClient(BaseClient):
         if not self._has_key:
             return {"error": "HIBP API key required for email lookups. Set HIBP_API_KEY in .env ($4.50/mo at haveibeenpwned.com/API/Key)."}
 
+        if invalid := self._reject_non_address(email):
+            return invalid
         try:
             data = await self.get(
                 f"/api/v3/breachedaccount/{quote(email, safe='')}",
@@ -131,12 +133,25 @@ class HibpClient(BaseClient):
         if not self._has_key:
             return {"error": "HIBP API key required for paste lookups. Set HIBP_API_KEY in .env."}
 
+        if invalid := self._reject_non_address(email):
+            return invalid
         try:
             data = await self.get(f"/api/v3/pasteaccount/{quote(email, safe='')}")
         except httpx.HTTPError as exc:
             return self._account_failure(exc, email, "paste_count", "pastes")
         logger.info("hibp: paste lookup, pastes=%d", len(data))
         return {"email": email, "paste_count": len(data), "pastes": data}
+
+    @staticmethod
+    def _reject_non_address(email: str) -> dict | None:
+        """Refuse a value with no "@". Escaping alone leaves ".." as a path step."""
+        if "@" in email:
+            return None
+        return {
+            "email": email,
+            "available": False,
+            "error": "Not an email address. No lookup was made.",
+        }
 
     def _account_failure(
         self, exc: httpx.HTTPError, email: str, count_key: str, list_key: str

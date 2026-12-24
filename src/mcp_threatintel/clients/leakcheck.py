@@ -39,10 +39,15 @@ class LeakCheckClient(BaseClient):
             Dict with match count and breach records.
         """
         params = {"query": query, "type": query_type}
+        reason = None
         try:
             data = await self.get("/api/v2/query/", params=params)
+            # A refusal can also arrive as HTTP 200.
+            if data.get("success") is False:
+                reason = "the query was refused"
         except httpx.HTTPError as exc:
             reason = self.failure_reason(exc)
+        if reason:
             logger.warning("leakcheck: lookup failed: %s", reason)
             return {
                 "query": query,
