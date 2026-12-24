@@ -235,14 +235,35 @@ def test_otx_recovers_when_the_list_shrinks_below_the_resume_point(conn, upstrea
     assert _sync(conn, "otx")["status"] == "ok"
 
 
+def test_a_page_that_always_fails_does_not_hide_new_pulses(conn, upstream):
+    upstream["handler"] = _paged(4, fail_on={3})
+    for _ in range(3):
+        upstream["requests"].clear()
+        asyncio.run(poller.poll_otx(conn))
+        assert _sync(conn, "otx")["status"] == "error"
+        assert _sync(conn, "otx")["last_success"] is None
+    # Poll 1 stopped at page 3, poll 2 failed there again, poll 3 starts over.
+    assert _pages(upstream)[:2] == [1, 2]
+
+
+def test_otx_pulse_revisions_reach_the_cache(conn, upstream):
+    upstream["handler"] = _reply({"results": [_pulse(1)], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    revised = {**_pulse(1), "adversary": "APT-SYNTHETIC", "attack_ids": [{"id": "T1059"}]}
+    upstream["handler"] = _reply({"results": [revised], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    row = conn.execute("SELECT adversary, attack_ids FROM pulses").fetchone()
+    assert tuple(row) == ("APT-SYNTHETIC", '["T1059"]')
+
+
 def test_one_malformed_pulse_does_not_block_the_feed(conn, upstream):
-    bad = [{**_pulse(1), "name": None}, {"name": "no id"}, "not a pulse"]
+    bad = [{**_pulse(1), "name": None}, {"name": "no id"}, "not a pulse", {**_pulse(4), "adversary": ["x"]}]
     odd = {**_pulse(2), "attack_ids": None, "indicators": None}
     upstream["handler"] = _reply({"results": [*bad, odd, _pulse(3)], "next": None})
     asyncio.run(poller.poll_otx(conn))
     row = _sync(conn, "otx")
     assert (row["status"], row["records_total"]) == ("partial", 2)
-    assert "3 malformed" in row["error_message"] and row["last_success"]
+    assert "4 malformed" in row["error_message"] and row["last_success"]
 
 
 # --- KEV ------------------------------------------------------------------
@@ -283,11 +304,14 @@ def test_an_older_cache_keeps_its_good_syncs_only(tmp_path):
         """CREATE TABLE feed_sync (source TEXT PRIMARY KEY, last_sync TEXT NOT NULL,
              records_added INTEGER, records_total INTEGER, status TEXT, error_message TEXT);
            INSERT INTO feed_sync VALUES ('otx', '2026-12-01', 0, 0, 'ok', NULL);
+           INSERT INTO feed_sync VALUES ('urlhaus', '2026-12-03', 0, 0, 'ok', NULL);
            INSERT INTO feed_sync VALUES ('feodo', '2026-12-02', 0, 0, 'error', 'x');"""
     )
     old.close()
     for _ in range(2):  # Idempotent.
         conn = db.init_db(path)
-        assert db.get_last_success(conn, "otx") == "2026-12-01"
+        assert db.get_last_success(conn, "urlhaus") == "2026-12-03"
+        # The old OTX cursor skipped pages, so it is not trusted.
+        assert db.get_last_success(conn, "otx") == ""
         assert db.get_last_success(conn, "feodo") == ""
         conn.close()

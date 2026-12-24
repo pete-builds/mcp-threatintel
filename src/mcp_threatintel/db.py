@@ -193,8 +193,18 @@ def upsert_pulse(conn: sqlite3.Connection, pulse: dict) -> None:
            :modified, :tags, :tlp, :references_list, :adversary,
            :targeted_countries, :malware_families, :attack_ids, :raw_json)
            ON CONFLICT(pulse_id) DO UPDATE SET
+             name = :name,
+             description = :description,
+             author = :author,
+             created = :created,
              modified = :modified,
              tags = :tags,
+             tlp = :tlp,
+             references_list = :references_list,
+             adversary = :adversary,
+             targeted_countries = :targeted_countries,
+             malware_families = :malware_families,
+             attack_ids = :attack_ids,
              raw_json = :raw_json
         """,
         pulse,
@@ -261,8 +271,10 @@ def migrate_feed_sync(conn: sqlite3.Connection) -> None:
             if "duplicate column" not in str(exc):
                 raise
     conn.execute(
+        # Not OTX: older builds read one page and moved on after failures, so its
+        # last sync proves nothing. Left NULL, the next poll reads everything.
         "UPDATE feed_sync SET last_success = last_sync"
-        " WHERE status = 'ok' AND last_success IS NULL"
+        " WHERE status = 'ok' AND last_success IS NULL AND source != 'otx'"
     )
     conn.commit()
 

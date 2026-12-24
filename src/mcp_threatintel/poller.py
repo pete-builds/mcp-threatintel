@@ -17,7 +17,6 @@ import os
 import sqlite3
 import time
 
-import httpx
 from dotenv import load_dotenv
 
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
@@ -125,6 +124,7 @@ async def poll_otx(conn):
     # is committed with its number, so a failure costs one page and not the read.
     modified_since = get_last_success(conn, "otx")
     page, window_start = get_resume_point(conn, "otx")
+    first_page = page
     last_page = page + OTX_PAGES_PER_POLL - 1
     added = skipped = 0
     more = True
@@ -143,8 +143,9 @@ async def poll_otx(conn):
     except Exception as e:
         logger.error("otx poll failed on page %d: %s", page, e)
         failure = f"Page {page}: {e}"
-        # The list got shorter than the resume point: start the window again.
-        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
+        # The resume page itself failed: the list got shorter, or that page is
+        # broken. Start the window again, so new pulses on page 1 still arrive.
+        if page == first_page:
             page = 1
     finally:
         await client.close()
@@ -175,7 +176,11 @@ def _store_pulse(conn, client, pulse) -> bool:
         upsert_pulse(conn, shaped)
         for pulse_id, indicator, ioc_type in indicators:
             upsert_pulse_indicator(conn, pulse_id, indicator, ioc_type)
-    except (AttributeError, KeyError, TypeError, sqlite3.IntegrityError) as e:
+    except (
+        AttributeError, KeyError, TypeError,
+        # Bad values only. OperationalError (locked, disk full) must propagate.
+        sqlite3.IntegrityError, sqlite3.InterfaceError, sqlite3.ProgrammingError,
+    ) as e:
         logger.warning("otx: skipped a malformed pulse: %s", type(e).__name__)
         return False
     return True

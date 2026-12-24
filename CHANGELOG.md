@@ -57,6 +57,8 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
   skipped for good. The poller now resumes where the last good read stopped.
   It also reads every page, not only the first 50 pulses, and one malformed
   pulse no longer stops the feed.
+- The first OTX poll after the upgrade reads the whole subscription again, to
+  fill gaps that older versions left. Revised pulses are updated in full.
 - KEV entries are updated in full. Before, a CVE later linked to ransomware kept
   its first `known_ransomware` value. CVEs withdrawn from the catalog are now
   removed.
