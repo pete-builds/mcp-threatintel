@@ -71,11 +71,11 @@ class AhmiaClient(BaseClient):
         try:
             html = await self._fetch_results_page(query)
         except AhmiaUnavailable as exc:
-            logger.warning("ahmia: query=%r unavailable: %s", query, exc)
+            logger.warning("ahmia: search unavailable: %s", exc)
             return _unavailable(query, str(exc))
 
         results = _parse_results(html, max_results)
-        logger.info("ahmia: query=%r results=%d", query, len(results))
+        logger.info("ahmia: search results=%d", len(results))
 
         return {
             "query": query,
