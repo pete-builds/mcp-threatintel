@@ -177,8 +177,19 @@ def test_an_unknown_source_is_refused(cache, name, args):
 
 
 @pytest.mark.parametrize("name", ["search_threats", "search_pulses"])
-def test_an_empty_search_is_refused(cache, name):
-    assert _call(name, query="  ")["status"] == "query_failed"
+@pytest.mark.parametrize("query", ["  ", "***", "???"])
+def test_a_search_for_nothing_is_refused(cache, name, query):
+    assert _call(name, query=query)["status"] == "query_failed"
+
+
+def test_a_stray_symbol_does_not_hide_matches(cache):
+    assert _call("search_threats", query="canary - ?")["status"] == "found"
+
+
+@pytest.mark.parametrize("found", [None, "3", True, [1]])
+def test_an_unreadable_leakcheck_count_is_not_zero(monkeypatch, found):
+    monkeypatch.setattr(server, "_leakcheck", _wire(LeakCheckClient("k"), {"success": True, "found": found, "result": None}))
+    assert _call("check_breach", query="x")["status"] == "provider_unavailable"
 
 
 def test_a_tag_is_found_beyond_the_first_page_of_matches(cache):

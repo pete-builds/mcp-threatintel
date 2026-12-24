@@ -71,8 +71,8 @@ def search(conn: sqlite3.Connection, text: str, now: datetime, source: str = "",
     sources = _chosen(source)
     if sources is None:
         return _unknown_source(query)
-    if not text.strip():
-        return ev.envelope(query, "query_failed", ["The query is empty"])
+    if not any(c.isalnum() for c in text):
+        return ev.envelope(query, "query_failed", ["The query has no letter or digit, so nothing was searched"])
 
     n = MAX_PER_KIND + 1
     # One feed, or "" for all of them.
@@ -99,8 +99,8 @@ def search(conn: sqlite3.Connection, text: str, now: datetime, source: str = "",
 def search_reports(conn: sqlite3.Connection, text: str, now: datetime, tags: str = "") -> dict:
     """Find OTX pulses by keyword, of any age."""
     query = {"value": text[:2048], "tags": tags[:500]}
-    if not text.strip():
-        return ev.envelope(query, "query_failed", ["The query is empty"])
+    if not any(c.isalnum() for c in text):
+        return ev.envelope(query, "query_failed", ["The query has no letter or digit, so nothing was searched"])
     pulses = db.search_pulses_fts(conn, text, tags=tags, limit=MAX_PER_KIND + 1)
     return _answer(query, ([], pulses, []), _feeds(conn), ("otx",), now, "OTX is current, and no pulse matches")
 

@@ -75,11 +75,10 @@ async def leakcheck(client, value: str, query_type: str, now: datetime) -> dict:
         }
         for r in data["results"]
     ]
-    total = data["found"] if isinstance(data["found"], int) else len(observations)
-    found = bool(total or observations)
+    total = max(data["found"], len(observations))
     return ev.envelope(
-        query, "found" if found else "no_known_match",
-        [f"LeakCheck reports {total} records" if found else "LeakCheck answered and has no record"],
+        query, "found" if total else "no_known_match",
+        [f"LeakCheck reports {total} records" if total else "LeakCheck answered and has no record"],
         observations=observations,
         observations_total=total,
         truncated=total > len(observations),

@@ -45,7 +45,7 @@ class LeakCheckClient(BaseClient):
             # A refusal can also arrive as HTTP 200.
             if data.get("success") is False:
                 reason = "the query was refused"
-            elif "found" not in data:
+            elif type(data.get("found")) is not int:
                 reason = "unreadable reply"
         except httpx.HTTPError as exc:
             reason = self.failure_reason(exc)
@@ -58,7 +58,7 @@ class LeakCheckClient(BaseClient):
                 "error": f"LeakCheck lookup failed: {reason}. This is NOT a clean result.",
             }
 
-        found = data.get("found", 0)
+        found = data["found"]
         results = data.get("result") or []
         logger.info("leakcheck: lookup type=%s found=%d", query_type, found)
 
