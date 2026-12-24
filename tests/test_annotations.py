@@ -1,13 +1,13 @@
 """Every tool declares itself read-only, and says whether it opens a socket.
 
-Twelve tools, all lookups, and not one writes anything a caller can observe.
+Eleven tools, all lookups, and not one writes anything a caller can observe.
 That is worth declaring rather than leaving to be inferred: an unannotated
 read-only server and an unannotated server full of delete tools are
 indistinguishable in the manifest.
 
 THE OPEN-WORLD SPLIT IS REAL, and it is the part that had to be checked
 rather than assumed. Seven tools query the local SQLite cache and never open a
-socket; the other five call LeakCheck, Ahmia, or HIBP. Marking them all
+socket; the other four call LeakCheck or HIBP. Marking them all
 open-world would have been the easy uniform answer and would have been wrong
 about half the surface. The cache is refreshed by a separate sync process, so
 the DATA originates externally -- but these tools do not go and get it, and
@@ -29,9 +29,9 @@ LOCAL = {
     "lookup_ioc", "search_threats", "get_recent_threats", "lookup_cve",
     "get_feed_status", "search_pulses", "get_evidence",
 }
-#: Call out to LeakCheck, Ahmia, or HIBP.
+#: Call out to LeakCheck or HIBP.
 REMOTE = {
-    "check_breach", "check_domain_breaches", "search_darkweb",
+    "check_breach", "check_domain_breaches",
     "check_email_breaches", "get_latest_breach",
 }
 
@@ -45,7 +45,8 @@ def tools():
 def test_the_expected_twelve_are_present(tools):
     """Guards the guard: an empty manifest would pass everything below.
 
-    check_password_breach left in 0.4.0 and get_evidence came in 0.5.0.
+    check_password_breach left in 0.4.0. In 0.5.0 get_evidence came and
+    search_darkweb left.
     """
     assert set(tools) == LOCAL | REMOTE
 

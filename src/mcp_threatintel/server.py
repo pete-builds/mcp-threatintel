@@ -28,7 +28,6 @@ from pete_mcp_core.settings import BaseCoreSettings
 from pydantic import AliasChoices, Field, SecretStr
 
 from mcp_threatintel import breaches, search
-from mcp_threatintel.clients.ahmia import AhmiaClient
 from mcp_threatintel.clients.hibp import HibpClient
 from mcp_threatintel.clients.leakcheck import LeakCheckClient
 from mcp_threatintel.db import connect, init_db
@@ -88,7 +87,6 @@ def _secret(v: SecretStr | None) -> str:
 # Optional clients (may not have API keys)
 _leakcheck = LeakCheckClient(_secret(settings.leakcheck_api_key)) if settings.leakcheck_api_key else None
 _hibp = HibpClient(api_key=_secret(settings.hibp_api_key))
-_ahmia = AhmiaClient()
 
 #: What main() serves when MCP_TRANSPORT is unset. The container sets nothing,
 #: so this is what a deployment runs.
@@ -138,7 +136,7 @@ _format = format_response
 
 
 # --- Tool annotations ---
-# Twelve tools, all of them lookups, and not one writes anything a caller can
+# Eleven tools, all of them lookups, and not one writes anything a caller can
 # observe. That is worth DECLARING rather than leaving to be inferred: an
 # unannotated read-only server and an unannotated server full of delete tools
 # are indistinguishable in the manifest, so a client trying to be careful has
@@ -148,7 +146,7 @@ _format = format_response
 # The open-world split is real. Seven tools query the local
 # SQLite cache and never open a socket: lookup_ioc, search_threats,
 # get_evidence, get_recent_threats, lookup_cve, get_feed_status, search_pulses. The other
-# five call out to LeakCheck, Ahmia, or HIBP. Marking everything open-world
+# four call out to LeakCheck or HIBP. Marking everything open-world
 # would have been the easy uniform answer and would have been wrong about half
 # the surface -- the cache is refreshed by a separate sync process, so the DATA
 # originates externally, but these tools do not go and get it.
@@ -370,34 +368,6 @@ async def check_domain_breaches(domain: str) -> str:
         JSON in the same form as check_breach.
     """
     return _format(await breaches.leakcheck(_leakcheck, domain, "domain", _now()))
-
-
-# ============================================================
-# Dark web search (Ahmia)
-# ============================================================
-
-
-@mcp.tool(annotations=READ_REMOTE)
-async def search_darkweb(query: str, max_results: Annotated[int, Field(ge=1, le=100)] = 20) -> str:
-    """Search the dark web via Ahmia.fi (.onion site index).
-
-    Searches Ahmia's index of Tor hidden services. Results include
-    .onion URLs, titles, and descriptions. You cannot visit these
-    URLs without Tor, but the metadata is valuable for research.
-
-    If Ahmia cannot be searched, the result has "available": false and an
-    "error" explaining why. That means no search happened; it is not an
-    empty result. Only "result_count": 0 means Ahmia found no matches.
-
-    Args:
-        query: Search terms (e.g. "TeamPCP", "litellm credentials").
-        max_results: Maximum results to return (default: 20).
-
-    Returns:
-        JSON with dark web search results including .onion URLs.
-    """
-    data = await _ahmia.search(query, max_results=max_results)
-    return _format(data)
 
 
 # ============================================================

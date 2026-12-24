@@ -44,6 +44,11 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 - Upstream records are stored as JSON. The poller converts older rows on its
   first run.
 
+### Removed
+
+- **Breaking:** `search_darkweb`. Ahmia blocks automated searches, so the tool
+  could only report that it had not searched.
+
 ### Fixed
 
 - URLhaus and MalwareBazaar return only their latest records. When more were
