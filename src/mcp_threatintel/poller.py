@@ -14,14 +14,16 @@ import argparse
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 
+import httpx
 from dotenv import load_dotenv
 
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, get_last_success, prune_vulnerabilities, _now
+from mcp_threatintel.db import init_db, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, get_last_success, get_resume_point, set_resume_point, prune_vulnerabilities
 
 load_dotenv()
 
@@ -34,6 +36,9 @@ logger = logging.getLogger("threatintel.poller")
 
 DB_PATH = os.getenv("DB_PATH", "/data/threatintel.db")
 ABUSECH_API_KEY = os.getenv("ABUSECH_API_KEY", "")
+
+#: Bounds one poll of a large subscription. The next poll continues from there.
+OTX_PAGES_PER_POLL = 100
 
 
 async def poll_urlhaus(conn):
@@ -116,35 +121,64 @@ async def poll_otx(conn):
         update_feed_sync(conn, "otx", 0, status="error", error="OTX_API_KEY not set")
         return
 
+    # Resume from the last read that finished, not the last one tried. Each page
+    # is committed with its number, so a failure costs one page and not the read.
+    modified_since = get_last_success(conn, "otx")
+    page, window_start = get_resume_point(conn, "otx")
+    last_page = page + OTX_PAGES_PER_POLL - 1
+    added = skipped = 0
+    more = True
+    failure = None
+    client = OtxClient(api_key)
     try:
-        client = OtxClient(api_key)
-
-        # Resume from the last poll that worked, not the last one tried.
-        started = _now()
-        modified_since = get_last_success(conn, "otx")
-        pulses, truncated = await client.get_subscribed_pulses(modified_since=modified_since)
-        added = 0
-        for p in pulses:
-            shaped = client.shape_pulse(p)
-            upsert_pulse(conn, shaped)
-            # Extract and store indicators
-            indicators = p.get("indicators", [])
-            for pulse_id, indicator, ioc_type in client.shape_indicators(p["id"], indicators):
-                upsert_pulse_indicator(conn, pulse_id, indicator, ioc_type)
-            added += 1
-        conn.commit()
-        if truncated:
-            update_feed_sync(
-                conn, "otx", added, status="partial", started=started,
-                error="Page limit reached: some subscribed pulses were not read",
-            )
-        else:
-            update_feed_sync(conn, "otx", added, started=started)
-        logger.info("otx: upserted %d pulses", added)
-        await client.close()
+        while more and page <= last_page:
+            pulses, more = await client.get_subscribed_page(page, modified_since)
+            for p in pulses:
+                if _store_pulse(conn, client, p):
+                    added += 1
+                else:
+                    skipped += 1
+            conn.commit()
+            page += 1
     except Exception as e:
-        logger.error("otx poll failed: %s", e)
-        update_feed_sync(conn, "otx", 0, status="error", error=str(e))
+        logger.error("otx poll failed on page %d: %s", page, e)
+        failure = f"Page {page}: {e}"
+        # The list got shorter than the resume point: start the window again.
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
+            page = 1
+    finally:
+        await client.close()
+
+    notes = [failure] if failure else []
+    if more and not failure:
+        notes.append(f"Read is not finished: continues at page {page} next poll")
+    if skipped:
+        notes.append(f"Skipped {skipped} malformed pulses")
+    status = "error" if failure else "partial" if notes else "ok"
+    finished = not more and not failure
+    update_feed_sync(
+        conn, "otx", added, status=status, error="; ".join(notes) or None,
+        started=window_start, complete=finished,
+    )
+    if finished:
+        set_resume_point(conn, "otx", None, None)
+    else:
+        set_resume_point(conn, "otx", page, window_start)
+    logger.info("otx: upserted %d pulses, skipped %d", added, skipped)
+
+
+def _store_pulse(conn, client, pulse) -> bool:
+    """Store one pulse. A malformed one is skipped so it cannot block the feed."""
+    try:
+        shaped = client.shape_pulse(pulse)
+        indicators = client.shape_indicators(pulse["id"], pulse.get("indicators") or [])
+        upsert_pulse(conn, shaped)
+        for pulse_id, indicator, ioc_type in indicators:
+            upsert_pulse_indicator(conn, pulse_id, indicator, ioc_type)
+    except (AttributeError, KeyError, TypeError, sqlite3.IntegrityError) as e:
+        logger.warning("otx: skipped a malformed pulse: %s", type(e).__name__)
+        return False
+    return True
 
 
 async def poll_cisa_kev(conn):

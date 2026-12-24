@@ -10,7 +10,6 @@ import httpx
 import pytest
 
 from mcp_threatintel import db, poller
-from mcp_threatintel.clients import otx
 from mcp_threatintel.clients.base import BaseClient
 from mcp_threatintel.indicators import normalize_indicator
 
@@ -178,12 +177,72 @@ def test_otx_reads_every_page_without_following_the_next_url(conn, upstream):
     assert (row["status"], row["records_total"]) == ("ok", 3)
 
 
-def test_otx_page_limit_is_reported(conn, upstream, monkeypatch):
-    monkeypatch.setattr(otx, "MAX_PAGES", 2)
-    upstream["handler"] = _reply({"results": [_pulse(1)], "next": "more"})
+def _paged(total, fail_on=()):
+    """An OTX with ``total`` one-pulse pages; pages in ``fail_on`` answer 503."""
+
+    def handler(request):
+        page = int(request.url.params["page"])
+        if page in fail_on:
+            return httpx.Response(503)
+        if page > total:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"results": [_pulse(page)], "next": page < total or None})
+
+    return handler
+
+
+def _pages(upstream):
+    return [int(r.url.params["page"]) for r in upstream["requests"]]
+
+
+def test_otx_continues_a_long_read_across_polls(conn, upstream, monkeypatch):
+    monkeypatch.setattr(poller, "OTX_PAGES_PER_POLL", 2)
+    upstream["handler"] = _paged(5)
+    seen = []
+    for _ in range(3):
+        asyncio.run(poller.poll_otx(conn))
+        row = _sync(conn, "otx")
+        seen.append((row["status"], bool(row["last_success"])))
+    assert seen == [("partial", False), ("partial", False), ("ok", True)]
+    assert _pages(upstream) == [1, 2, 3, 4, 5]
+    assert row["records_total"] == 5
+    # The next read starts over, from when the long one began.
+    asyncio.run(poller.poll_otx(conn))
+    last = upstream["requests"][4 + 1].url.params
+    assert (last["page"], last["modified_since"]) == ("1", row["last_success"])
+
+
+def test_otx_keeps_the_pages_read_before_a_failure(conn, upstream):
+    upstream["handler"] = _paged(4, fail_on={3})
     asyncio.run(poller.poll_otx(conn))
     row = _sync(conn, "otx")
-    assert row["status"] == "partial" and row["last_success"]
+    assert (row["status"], row["records_total"], row["last_success"]) == ("error", 2, None)
+    assert _pages(upstream) == [1, 2, 3, 3, 3]  # Retried before giving up.
+
+    upstream["requests"].clear()
+    upstream["handler"] = _paged(4)
+    asyncio.run(poller.poll_otx(conn))
+    assert _pages(upstream) == [3, 4]
+    assert _sync(conn, "otx")["status"] == "ok"
+
+
+def test_otx_recovers_when_the_list_shrinks_below_the_resume_point(conn, upstream):
+    upstream["handler"] = _paged(4, fail_on={3})
+    asyncio.run(poller.poll_otx(conn))
+    upstream["handler"] = _paged(1)
+    asyncio.run(poller.poll_otx(conn))
+    asyncio.run(poller.poll_otx(conn))
+    assert _sync(conn, "otx")["status"] == "ok"
+
+
+def test_one_malformed_pulse_does_not_block_the_feed(conn, upstream):
+    bad = [{**_pulse(1), "name": None}, {"name": "no id"}, "not a pulse"]
+    odd = {**_pulse(2), "attack_ids": None, "indicators": None}
+    upstream["handler"] = _reply({"results": [*bad, odd, _pulse(3)], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    row = _sync(conn, "otx")
+    assert (row["status"], row["records_total"]) == ("partial", 2)
+    assert "3 malformed" in row["error_message"] and row["last_success"]
 
 
 # --- KEV ------------------------------------------------------------------

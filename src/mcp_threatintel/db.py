@@ -144,7 +144,9 @@ CREATE TABLE IF NOT EXISTS feed_sync (
     records_total INTEGER DEFAULT 0,
     status TEXT DEFAULT 'ok',
     error_message TEXT,
-    last_success TEXT
+    last_success TEXT,
+    resume_page INTEGER,
+    window_start TEXT
 );
 """
 
@@ -246,19 +248,43 @@ def prune_vulnerabilities(conn: sqlite3.Connection, current: set[str]) -> int:
 
 
 def migrate_feed_sync(conn: sqlite3.Connection) -> None:
-    """Add ``last_success`` to a cache written before 0.4.0."""
+    """Add the columns that a cache written before 0.4.0 lacks."""
     columns = {r["name"] for r in conn.execute("PRAGMA table_info(feed_sync)")}
     if "last_success" in columns:
         return
-    try:
-        conn.execute("ALTER TABLE feed_sync ADD COLUMN last_success TEXT")
-    except sqlite3.OperationalError as exc:
-        # The server and the poller start together and share this file.
-        if "duplicate column" not in str(exc):
-            raise
+    # last_success goes last: its presence means the migration finished.
+    for column in ("resume_page INTEGER", "window_start TEXT", "last_success TEXT"):
+        try:
+            conn.execute(f"ALTER TABLE feed_sync ADD COLUMN {column}")
+        except sqlite3.OperationalError as exc:
+            # The server and the poller start together and share this file.
+            if "duplicate column" not in str(exc):
+                raise
     conn.execute(
         "UPDATE feed_sync SET last_success = last_sync"
         " WHERE status = 'ok' AND last_success IS NULL"
+    )
+    conn.commit()
+
+
+def get_resume_point(conn: sqlite3.Connection, source: str) -> tuple[int, str]:
+    """The page an unfinished read reached, and when that read began.
+
+    ``(1, now)`` when there is nothing to resume.
+    """
+    row = conn.execute(
+        "SELECT resume_page, window_start FROM feed_sync WHERE source = ?", (source,)
+    ).fetchone()
+    if row and row["resume_page"] and row["window_start"]:
+        return row["resume_page"], row["window_start"]
+    return 1, _now()
+
+
+def set_resume_point(conn: sqlite3.Connection, source: str, page: int | None, window_start: str | None) -> None:
+    """Remember where to continue, or clear it with ``None``."""
+    conn.execute(
+        "UPDATE feed_sync SET resume_page = ?, window_start = ? WHERE source = ?",
+        (page, window_start, source),
     )
     conn.commit()
 
@@ -271,13 +297,14 @@ def get_last_success(conn: sqlite3.Connection, source: str) -> str:
     return (row["last_success"] if row else None) or ""
 
 
-def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None) -> None:
+def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None) -> None:
     """Record one sync attempt for a feed.
 
     ``last_sync`` is the last attempt. ``last_success`` moves only when the feed
     was read, so a failure cannot hide the gap it leaves. Pass ``started`` when
     the value is used as a cursor: records published during the poll are then
-    picked up by the next one.
+    picked up by the next one. ``complete`` says whether the whole feed was read,
+    and defaults to any status but "error".
     """
     if source == "otx":
         total = conn.execute("SELECT COUNT(*) FROM pulses").fetchone()[0]
@@ -286,7 +313,9 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
     else:
         total = conn.execute("SELECT COUNT(*) FROM iocs WHERE source = ?", (source,)).fetchone()[0]
     now = _now()
-    success = None if status == "error" else (started or now)
+    if complete is None:
+        complete = status != "error"
+    success = (started or now) if complete else None
     conn.execute(
         """INSERT INTO feed_sync (source, last_sync, records_added, records_total,
              status, error_message, last_success)
