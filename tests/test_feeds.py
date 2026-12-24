@@ -91,6 +91,7 @@ def test_lookup_does_not_match_a_neighbour(conn, upstream, query):
 def test_a_host_lookup_finds_listed_urls_on_it(conn, host):
     urls = [
         "https://evil.example/Path", "http://evil.example:8080/x",
+        "http://evil.example", "https://evil.example?x=1", "http://evil.example#x",
         "http://notevil.example/x", "http://evil.example.org/x", "http://a.example/evil.example/",
     ]
     for url in urls:
@@ -99,11 +100,19 @@ def test_a_host_lookup_finds_listed_urls_on_it(conn, host):
             tags=None, confidence=None, malware_family=None, threat_type=None, raw_json="{}",
         )
     found, truncated = db.lookup_urls_on_host(conn, host)
-    assert {r["indicator"] for r in found} == set(urls[:2]) and not truncated
+    assert {r["indicator"] for r in found} == set(urls[:5]) and not truncated
     assert len(db.lookup_urls_on_host(conn, host, limit=1)[0]) == 1
     assert db.lookup_urls_on_host(conn, host, limit=1)[1] is True
     # A URL listing is not a listing of the host.
     assert db.lookup_indicator(conn, host) == []
+
+
+def test_a_host_lookup_finds_urls_that_only_otx_lists(conn, upstream):
+    pulse = {**_pulse(1), "indicators": [{"indicator": "http://evil.example/x", "type": "URL"}]}
+    upstream["handler"] = _reply({"results": [pulse], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    (row,), _ = db.lookup_urls_on_host(conn, "evil.example")
+    assert (row["source"], row["pulse_name"]) == ("otx", "p1")
 
 
 def test_an_older_cache_is_normalised_once(tmp_path):
