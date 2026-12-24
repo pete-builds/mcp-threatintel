@@ -121,9 +121,9 @@ def test_fts_finds_cve_ip_and_domain(conn):
 @pytest.mark.parametrize("query", ["CVE-2026-109618", "Calif.io", 'emotet"', "what is Log4j?"])
 def test_search_tools_return_json_for_awkward_queries(query):
     threats = getattr(server.search_threats, "fn", server.search_threats)
-    assert json.loads(asyncio.run(threats(query=query)))["query"] == query
+    assert json.loads(asyncio.run(threats(query=query)))["query"]["value"] == query
     pulses = getattr(server.search_pulses, "fn", server.search_pulses)
-    assert json.loads(asyncio.run(pulses(query=query)))["query"] == query
+    assert json.loads(asyncio.run(pulses(query=query)))["query"]["value"] == query
 
 
 # --- Time windows ------------------------------------------------------------

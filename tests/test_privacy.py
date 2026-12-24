@@ -58,14 +58,14 @@ def leaky(monkeypatch):
 async def test_breach_records_carry_no_exposed_value(leaky, tool):
     raw = await getattr(tool, "fn", tool)("example.com")
     out = json.loads(raw)
-    record = out["results"][0]
+    record = out["observations"][0]
     # Positive control: the record really was processed.
-    assert record["source"] == "SyntheticBreach"
+    assert record["untrusted_text"]["breach"] == "SyntheticBreach"
     assert record["password_exposed"] and record["hash_exposed"]
-    assert record["account"] == "c***@example.com"
+    assert record["untrusted_text"]["account"] == "c***@example.com"
     for secret in (PASSWORD, PASSWORD[:2] + "*", HASH, EMAIL, USERNAME, "5550100"):
         assert secret not in raw
-    assert (out["returned"], out["truncated"]) == (MAX_RECORDS, True)
+    assert (len(out["observations"]), out["truncated"]) == (MAX_RECORDS, True)
 
 
 async def test_no_tool_accepts_a_password():

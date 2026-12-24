@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 from datetime import datetime, timezone
+from typing import Annotated
 
 import fastmcp
 from dotenv import load_dotenv
@@ -26,22 +27,11 @@ from pete_mcp_core import (
 from pete_mcp_core.settings import BaseCoreSettings
 from pydantic import AliasChoices, Field, SecretStr
 
+from mcp_threatintel import breaches, search
 from mcp_threatintel.clients.ahmia import AhmiaClient
 from mcp_threatintel.clients.hibp import HibpClient
 from mcp_threatintel.clients.leakcheck import LeakCheckClient
-from mcp_threatintel.clients.otx import OtxClient
-from mcp_threatintel.db import (
-    connect,
-    init_db,
-    search_iocs_fts,
-    search_pulses_fts,
-    search_vulns_fts,
-    get_recent_iocs,
-    get_recent_summary,
-    lookup_cve as db_lookup_cve,
-    get_feed_status as db_get_feed_status,
-    get_db_stats,
-)
+from mcp_threatintel.db import connect, init_db
 from mcp_threatintel.evidence import envelope
 from mcp_threatintel.lookup import find_evidence, look_up_indicator
 
@@ -60,9 +50,6 @@ class ThreatIntelSettings(BaseCoreSettings):
     leakcheck_api_key: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("LEAKCHECK_API_KEY", "MCP_LEAKCHECK_API_KEY"),
-    )
-    otx_api_key: SecretStr | None = Field(
-        default=None, validation_alias=AliasChoices("OTX_API_KEY", "MCP_OTX_API_KEY")
     )
     # The bearer token every HTTP client must present. MCP_AUTH_TOKEN is the
     # canonical name. MCP_THREATINTEL_AUTH_TOKEN is the legacy name, still
@@ -100,7 +87,6 @@ def _secret(v: SecretStr | None) -> str:
 
 # Optional clients (may not have API keys)
 _leakcheck = LeakCheckClient(_secret(settings.leakcheck_api_key)) if settings.leakcheck_api_key else None
-_otx = OtxClient(_secret(settings.otx_api_key)) if settings.otx_api_key else None
 _hibp = HibpClient(api_key=_secret(settings.hibp_api_key))
 _ahmia = AhmiaClient()
 
@@ -190,19 +176,22 @@ READ_LOCAL = {
 }
 
 
-def _answer(question, value: str) -> str:
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _answer(question, *args, **kwargs) -> str:
     """Run one cache question. An unreadable cache is a failure, not "nothing found"."""
     try:
         with connect(DB_PATH) as conn:
-            return _format(question(conn, value, datetime.now(timezone.utc)))
+            return _format(question(conn, *args, **kwargs))
     except sqlite3.Error as exc:
         logger.error("cache read failed: %s", exc)
-        return _format(envelope({"value": value[:2048]}, "query_failed", ["The local cache could not be read"]))
+        return _format(envelope({}, "query_failed", ["The local cache could not be read"]))
 
 
-def _clean_row(row: dict) -> dict:
-    """Remove raw_json from results to keep responses concise."""
-    return {k: v for k, v in row.items() if k != "raw_json"}
+Days = Annotated[int, Field(ge=1, le=3650)]
+Hours = Annotated[int, Field(ge=1, le=168)]
 
 
 # ============================================================
@@ -233,7 +222,7 @@ async def lookup_ioc(indicator: str) -> str:
         which sources were readable, and "related" holds listings of the
         indicator's host or of URLs on it, which do not affect the status.
     """
-    return _answer(look_up_indicator, indicator)
+    return _answer(look_up_indicator, indicator, _now())
 
 
 @mcp.tool(annotations=READ_LOCAL)
@@ -249,73 +238,54 @@ async def get_evidence(evidence_id: str) -> str:
         JSON with status found, not_in_cache or query_failed. The source's own
         record is under "untrusted_text".
     """
-    return _answer(find_evidence, evidence_id)
+    return _answer(find_evidence, evidence_id, _now())
 
 
 @mcp.tool(annotations=READ_LOCAL)
 async def search_threats(
     query: str,
     source: str = "",
-    days: int = 30,
+    days: Days = 30,
 ) -> str:
-    """Full-text search across all threat intelligence data.
+    """Full-text search across all cached threat intelligence.
 
-    Searches IOCs, OTX pulses, and CISA vulnerabilities by keyword.
+    Searches indicators, OTX pulses and CISA KEV vulnerabilities by keyword.
     Useful for "anything related to Emotet?" or "what do we know about Log4j?"
 
     Args:
         query: Search keywords (e.g. "emotet", "log4j", "ransomware").
-        source: Filter to a specific source: urlhaus, malwarebazaar,
-            threatfox, feodo, otx, cisa. Leave empty for all sources.
-        days: Only return results from the last N days (default: 30).
+        source: One of urlhaus, malwarebazaar, threatfox, feodo, otx, cisa.
+            Leave empty for all.
+        days: Only records from the last N days. For a KEV vulnerability that is
+            the day it was added, so use a large number for older ones.
 
     Returns:
-        JSON with matching IOCs, pulses, and vulnerabilities.
+        JSON. "status" is found, no_known_match, insufficient_evidence (nothing
+        found, but a source is missing or old), provider_unavailable or
+        query_failed. "older_matches" is true when the window hides matches.
     """
-    with connect(DB_PATH) as conn:
-        iocs = search_iocs_fts(conn, query, source=source, days=days)
-        pulses = search_pulses_fts(conn, query)
-        vulns = search_vulns_fts(conn, query)
-
-    return _format({
-        "query": query,
-        "ioc_count": len(iocs),
-        "iocs": [_clean_row(i) for i in iocs],
-        "pulse_count": len(pulses),
-        "pulses": [_clean_row(p) for p in pulses],
-        "vuln_count": len(vulns),
-        "vulnerabilities": [_clean_row(v) for v in vulns],
-    })
+    return _answer(search.search, query, _now(), source=source, days=days)
 
 
 @mcp.tool(annotations=READ_LOCAL)
 async def get_recent_threats(
     source: str = "",
-    hours: int = 24,
+    hours: Hours = 24,
 ) -> str:
-    """Get the most recent threat intelligence from the last N hours.
+    """Get the newest threat intelligence from the last N hours.
 
     Great for "what's hot right now" or daily threat briefings.
 
     Args:
-        source: Filter to one source, or leave empty for all.
-        hours: How far back to look (default: 24, max: 168).
+        source: One of urlhaus, malwarebazaar, threatfox, feodo, otx, cisa.
+            Leave empty for all.
+        hours: How far back to look, up to 168.
 
     Returns:
-        JSON with recent IOCs and summary stats.
+        JSON with the newest records and "indicator_counts" for the whole window.
+        "status" has the same values as in search_threats.
     """
-    hours = min(hours, 168)
-    with connect(DB_PATH) as conn:
-        iocs = get_recent_iocs(conn, source=source, hours=hours)
-        summary = get_recent_summary(conn, hours=hours)
-
-    return _format({
-        "hours": hours,
-        "source_filter": source or "all",
-        "summary": summary,
-        "ioc_count": len(iocs),
-        "iocs": [_clean_row(i) for i in iocs],
-    })
+    return _answer(search.recent, source, _now(), hours=hours)
 
 
 @mcp.tool(annotations=READ_LOCAL)
@@ -326,39 +296,23 @@ async def lookup_cve(cve_id: str) -> str:
         cve_id: The CVE identifier (e.g. "CVE-2024-1234").
 
     Returns:
-        JSON with vulnerability details including vendor, product,
-        description, remediation due date, and ransomware usage.
+        JSON. Status found means CISA knows of exploitation. no_known_match means
+        only that the catalog does not list it, not that the CVE is minor.
     """
-    with connect(DB_PATH) as conn:
-        vuln = db_lookup_cve(conn, cve_id)
-    if vuln:
-        return _format({"found": True, **_clean_row(vuln)})
-    return _format({"found": False, "cve_id": cve_id, "message": "Not found in CISA KEV catalog"})
+    return _answer(search.look_up_cve, cve_id, _now())
 
 
 @mcp.tool(annotations=READ_LOCAL)
 async def get_feed_status() -> str:
-    """Show sync status for all threat intelligence feeds.
-
-    Returns the last attempt (last_sync), the last attempt that worked
-    (last_success), record counts, and error status for each data source.
-    Status "partial" means some records were not read. Use this to check if feeds are healthy and current.
+    """Show whether each threat feed is current.
 
     Returns:
-        JSON with per-source sync status and overall database stats.
+        JSON. Status is current or degraded. "coverage" has one entry per feed:
+        current, partial (the last read missed records), out_of_date, failed,
+        never_synced or not_configured, with sync times and record counts.
     """
-    with connect(DB_PATH) as conn:
-        feeds = db_get_feed_status(conn)
-        stats = get_db_stats(conn)
-
-    return _format({
-        "database_stats": stats,
-        "feeds": feeds,
-        "leakcheck_available": _leakcheck is not None,
-        "otx_live_available": _otx is not None,
-        "hibp_key_configured": _hibp._has_key,
-        "ahmia_available": True,
-    })
+    live = {"leakcheck": _leakcheck is not None, "hibp_email": _hibp._has_key}
+    return _answer(search.feed_status, _now(), live)
 
 
 @mcp.tool(annotations=READ_LOCAL)
@@ -366,28 +320,17 @@ async def search_pulses(
     query: str,
     tags: str = "",
 ) -> str:
-    """Search AlienVault OTX community threat pulses.
-
-    OTX pulses are community-contributed threat reports with IOCs,
-    MITRE ATT&CK mappings, and references.
+    """Search AlienVault OTX community threat reports ("pulses") of any age.
 
     Args:
         query: Search keywords (e.g. "APT29", "phishing campaign").
-        tags: Comma-separated tags to filter by (e.g. "ransomware,apt").
+        tags: Comma-separated tags. A pulse with any one of them matches.
 
     Returns:
-        JSON with matching pulses including name, author, description,
-        and MITRE ATT&CK IDs.
+        JSON with matching reports: name, author, description and MITRE ATT&CK
+        IDs. "status" has the same values as in search_threats.
     """
-    with connect(DB_PATH) as conn:
-        pulses = search_pulses_fts(conn, query, tags=tags)
-
-    return _format({
-        "query": query,
-        "tags_filter": tags or "none",
-        "count": len(pulses),
-        "pulses": [_clean_row(p) for p in pulses],
-    })
+    return _answer(search.search_reports, query, _now(), tags=tags)
 
 
 @mcp.tool(annotations=READ_REMOTE)
@@ -397,9 +340,8 @@ async def check_breach(
 ) -> str:
     """Check LeakCheck for breached credentials from dark web dumps.
 
-    Searches 7B+ records from breach dumps, paste sites, and dark web
-    markets. Use this to check if an email, domain, username, or hash
-    has been compromised.
+    Sends the query to LeakCheck. Use this to check if an email, domain,
+    username, or hash appears in known breach data.
 
     Args:
         query: The value to search (email, domain, username, hash, phone).
@@ -408,38 +350,26 @@ async def check_breach(
 
     Returns:
         JSON with breach records: source, date, a masked account, and which
-        kinds of data were exposed. Exposed values are never returned. If
-        "available" is false the lookup failed, which is not a clean result.
+        kinds of data were exposed. Exposed values are never returned. Status is
+        found, no_known_match, or provider_unavailable (the lookup failed, which
+        is not a clean result).
     """
-    if not _leakcheck:
-        return _format({
-            "error": "LeakCheck not configured. Set LEAKCHECK_API_KEY in .env.",
-        })
-
-    data = await _leakcheck.lookup(query, query_type=query_type)
-    return _format(data)
+    return _format(await breaches.leakcheck(_leakcheck, query, query_type, _now()))
 
 
 @mcp.tool(annotations=READ_REMOTE)
 async def check_domain_breaches(domain: str) -> str:
-    """Check all known breaches for a domain.
+    """Check LeakCheck for all known breaches of accounts at a domain.
 
-    Answers "Has anyone at litellm.ai been compromised?" Returns
-    affected accounts and breach sources from dark web data.
+    Answers "Has anyone at example.com been compromised?"
 
     Args:
-        domain: Domain to check (e.g. "litellm.ai").
+        domain: Domain to check (e.g. "example.com").
 
     Returns:
-        JSON with masked accounts, breach sources, and dates.
+        JSON in the same form as check_breach.
     """
-    if not _leakcheck:
-        return _format({
-            "error": "LeakCheck not configured. Set LEAKCHECK_API_KEY in .env.",
-        })
-
-    data = await _leakcheck.lookup_domain(domain)
-    return _format(data)
+    return _format(await breaches.leakcheck(_leakcheck, domain, "domain", _now()))
 
 
 # ============================================================
@@ -448,7 +378,7 @@ async def check_domain_breaches(domain: str) -> str:
 
 
 @mcp.tool(annotations=READ_REMOTE)
-async def search_darkweb(query: str, max_results: int = 20) -> str:
+async def search_darkweb(query: str, max_results: Annotated[int, Field(ge=1, le=100)] = 20) -> str:
     """Search the dark web via Ahmia.fi (.onion site index).
 
     Searches Ahmia's index of Tor hidden services. Results include
@@ -479,30 +409,28 @@ async def search_darkweb(query: str, max_results: int = 20) -> str:
 async def check_email_breaches(email: str) -> str:
     """Check if an email has been in any known data breaches via HIBP.
 
-    Requires a HIBP API key. "status": "no_known_match" means HIBP has no
-    record of the address. "available": false means the lookup failed.
+    Sends the address to HIBP. Requires a HIBP API key.
 
     Args:
         email: Email address to check.
 
     Returns:
-        JSON with breaches containing this email, or error if no key.
+        JSON. Status is found, no_known_match (HIBP has no record of the
+        address), provider_unavailable (the lookup failed) or query_failed.
     """
-    data = await _hibp.check_email(email)
-    return _format(data)
+    return _format(await breaches.hibp_email(_hibp, email, _hibp._has_key, _now()))
 
 
 @mcp.tool(annotations=READ_REMOTE)
 async def get_latest_breach() -> str:
-    """Get the most recently added breach from Have I Been Pwned.
+    """Get the breach most recently added to Have I Been Pwned.
 
     Free, no API key needed. Useful for staying current on new breaches.
 
     Returns:
-        JSON with the latest breach details (name, date, data classes, count).
+        JSON with the breach's name, dates, account count and exposed data types.
     """
-    data = await _hibp.get_latest_breach()
-    return _format(data)
+    return _format(await breaches.hibp_latest(_hibp, _now()))
 
 
 # ============================================================
