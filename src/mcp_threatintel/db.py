@@ -49,6 +49,7 @@ def migrate_cached_rows(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
     if version < 2:
+        conn.execute("UPDATE iocs SET type = 'hash_sha1' WHERE type = 'sha1_hash'")
         # Up to 0.4.1 most OTX pulses could not be read. Read them all again.
         conn.execute(
             "UPDATE feed_sync SET last_success = NULL, resume_page = NULL,"

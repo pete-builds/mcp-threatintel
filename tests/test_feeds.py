@@ -386,21 +386,31 @@ def test_otx_attack_ids_in_the_shape_the_feed_sends(conn, upstream):
 def test_an_upgrade_reads_skipped_otx_pulses_again(conn, upstream):
     upstream["handler"] = _reply({"results": [], "next": None})
     asyncio.run(poller.poll_otx(conn))
+    conn.execute("INSERT INTO iocs (indicator, type, source) VALUES ('x', 'sha1_hash', 'threatfox')")
     conn.execute("PRAGMA user_version = 1")
     db.migrate_cached_rows(conn)
     assert db.get_last_success(conn, "otx") == ""
+    assert db.lookup_indicator(conn, "x")[0]["type"] == "hash_sha1"
     # Only once.
     asyncio.run(poller.poll_otx(conn))
     db.migrate_cached_rows(conn)
     assert db.get_last_success(conn, "otx")
 
 
-def test_mostly_unreadable_otx_pages_are_an_error(conn, upstream):
-    bad = [{"renamed": n} for n in range(8)]
-    upstream["handler"] = _reply({"results": [*bad, *map(_pulse, range(4))], "next": None})
-    asyncio.run(poller.poll_otx(conn))
-    row = _sync(conn, "otx")
-    assert (row["status"], row["last_success"]) == ("error", None)
+def test_a_mostly_unreadable_read_is_an_error_but_reads_every_page(conn, upstream):
+    def handler(request):
+        page = int(request.url.params["page"])
+        bad = [{"renamed": n} for n in range(20)] if page == 1 else []
+        return httpx.Response(200, json={"results": [*bad, _pulse(page)], "next": page < 3 or None})
+
+    upstream["handler"] = handler
+    for _ in range(2):
+        upstream["requests"].clear()
+        asyncio.run(poller.poll_otx(conn))
+        row = _sync(conn, "otx")
+        assert (row["status"], row["last_success"], row["records_total"]) == ("error", None, 3)
+        assert "3 of 23" in row["error_message"]
+        assert _pages(upstream) == [1, 2, 3]
 
 
 def test_a_changed_otx_format_is_an_error_and_moves_no_cursor(conn, upstream):
