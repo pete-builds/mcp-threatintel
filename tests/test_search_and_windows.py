@@ -180,7 +180,8 @@ def test_migration_repairs_rows_written_by_older_builds(tmp_path):
     c.commit()
     c.close()
 
-    c = db.init_db(path)  # startup runs the migration
+    c = db.init_db(path)
+    db.migrate_cached_rows(c)  # the poller's first run
     rows = c.execute("SELECT source, first_seen, last_seen FROM iocs ORDER BY source").fetchall()
     canonical = ts.isoformat()
     assert [tuple(r) for r in rows] == [

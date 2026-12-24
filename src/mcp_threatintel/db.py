@@ -31,9 +31,23 @@ def init_db(path: str) -> sqlite3.Connection:
     _configure(conn)
     conn.executescript(SCHEMA)
     migrate_feed_sync(conn)
+    return conn
+
+
+def migrate_cached_rows(conn: sqlite3.Connection) -> None:
+    """Bring rows cached by older versions up to date, once per cache.
+
+    Reads every row and can take minutes on a large cache. So the poller runs
+    it and the server does not: the server must open its port at once, and a
+    health check that times out would roll the upgrade back.
+    ``PRAGMA user_version`` marks it done. An interrupted run continues.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+        return
     migrate_ioc_timestamps(conn)
     migrate_indicators(conn)
-    return conn
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
 
 
 @contextmanager
@@ -613,40 +627,41 @@ def migrate_ioc_timestamps(conn: sqlite3.Connection, batch: int = 2000) -> int:
     matches the selection. Commits in batches to keep write locks short.
     Returns the number of rows changed.
     """
-    rows = conn.execute(
-        """SELECT id, first_seen, last_seen, raw_json FROM iocs
-           WHERE last_seen IS NULL OR last_seen NOT LIKE ?
-              OR (first_seen IS NOT NULL AND first_seen NOT LIKE ?)""",
-        (_CANONICAL_TS, _CANONICAL_TS),
-    ).fetchall()
     changed = 0
-    for row in rows:
-        first = row["first_seen"] or _from_raw(row["raw_json"], _RAW_FIRST_KEYS)
-        last = row["last_seen"] or _from_raw(row["raw_json"], _RAW_LAST_KEYS)
-        new_first = normalize_ts(first)
-        new_last = normalize_ts(last) or new_first
-        if (new_first, new_last) == (row["first_seen"], row["last_seen"]):
-            continue
-        conn.execute(
-            "UPDATE iocs SET first_seen = ?, last_seen = ? WHERE id = ?",
-            (new_first, new_last, row["id"]),
-        )
-        changed += 1
-        if changed % batch == 0:
-            conn.commit()
-    conn.commit()
-    return changed
+    last_id = 0
+    while True:
+        # In batches: a large cache does not fit in memory with its raw records.
+        rows = conn.execute(
+            """SELECT id, first_seen, last_seen, raw_json FROM iocs
+               WHERE id > ? AND (last_seen IS NULL OR last_seen NOT LIKE ?
+                  OR (first_seen IS NOT NULL AND first_seen NOT LIKE ?))
+               ORDER BY id LIMIT ?""",
+            (last_id, _CANONICAL_TS, _CANONICAL_TS, batch),
+        ).fetchall()
+        if not rows:
+            return changed
+        last_id = rows[-1]["id"]
+        for row in rows:
+            first = row["first_seen"] or _from_raw(row["raw_json"], _RAW_FIRST_KEYS)
+            last = row["last_seen"] or _from_raw(row["raw_json"], _RAW_LAST_KEYS)
+            new_first = normalize_ts(first)
+            new_last = normalize_ts(last) or new_first
+            if (new_first, new_last) == (row["first_seen"], row["last_seen"]):
+                continue
+            conn.execute(
+                "UPDATE iocs SET first_seen = ?, last_seen = ? WHERE id = ?",
+                (new_first, new_last, row["id"]),
+            )
+            changed += 1
+        conn.commit()
 
 
 def migrate_indicators(conn: sqlite3.Connection) -> int:
-    """Normalise indicators cached before 0.4.0. Runs once per cache.
+    """Normalise indicators cached before 0.4.0.
 
-    ``PRAGMA user_version`` marks it done, because this reads every row. Two
-    rows that become the same indicator are merged, keeping the widest dates.
-    Pulse indicators are not touched: the next OTX poll replaces them.
+    Two rows that become the same indicator are merged, keeping the widest
+    dates. Pulse indicators are not touched: the next OTX poll replaces them.
     """
-    if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
-        return 0
     changed = [
         (row["id"], normalized)
         for row in conn.execute("SELECT id, indicator FROM iocs")
@@ -669,7 +684,6 @@ def migrate_indicators(conn: sqlite3.Connection) -> int:
             (row_id, normalized),
         )
         conn.execute("DELETE FROM iocs WHERE id = ?", (row_id,))
-    conn.execute("PRAGMA user_version = 1")
     conn.commit()
     return len(changed)
 

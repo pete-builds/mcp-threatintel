@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from mcp_threatintel import db, poller
+from mcp_threatintel.clients import otx
 from mcp_threatintel.clients.base import BaseClient
 from mcp_threatintel.indicators import normalize_indicator
 
@@ -133,12 +134,48 @@ def test_an_older_cache_is_normalised_once(tmp_path):
     conn.close()
 
     conn = db.init_db(path)
+    db.migrate_cached_rows(conn)
     found = {r["source"]: r for r in db.lookup_indicator(conn, "OLD.example")}
     assert set(found) == {"a", "b"}
     assert conn.execute("SELECT COUNT(*) FROM iocs").fetchone()[0] == 3
     assert found["a"]["first_seen"].startswith("2026-01-01")
     assert found["a"]["last_seen"].startswith("2026-01-05")
-    assert db.migrate_indicators(conn) == 0
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    conn.close()
+
+
+def test_opening_a_cache_does_not_convert_its_rows(tmp_path):
+    """The server opens the cache before it opens its port.
+
+    0.4.0 converted every row there, so a large cache failed its health check.
+    """
+    path = str(tmp_path / "old.db")
+    conn = db.init_db(path)
+    conn.execute(
+        "INSERT INTO iocs (indicator, type, source, last_seen)"
+        " VALUES ('OLD.example', 'domain', 'a', '2026-01-01 00:00:00 UTC')"
+    )
+    conn.commit()
+    conn.close()
+    conn = db.init_db(path)
+    before = conn.execute("SELECT indicator, last_seen FROM iocs").fetchone()
+    assert tuple(before) == ("OLD.example", "2026-01-01 00:00:00 UTC")
+    db.migrate_cached_rows(conn)
+    after = conn.execute("SELECT indicator, last_seen FROM iocs").fetchone()
+    assert tuple(after) == ("old.example", "2026-01-01T00:00:00+00:00")
+    conn.close()
+
+
+def test_a_poll_cycle_converts_older_rows(tmp_path, upstream, monkeypatch):
+    path = str(tmp_path / "old.db")
+    monkeypatch.setattr(poller, "DB_PATH", path)
+    conn = db.init_db(path)
+    conn.execute("INSERT INTO iocs (indicator, type, source) VALUES ('OLD.example', 'domain', 'a')")
+    conn.commit()
+    upstream["handler"] = _reply({}, 503)
+    monkeypatch.setattr(otx, "PAGE_ATTEMPTS", 1)
+    asyncio.run(poller.poll_all())
+    assert len(db.lookup_indicator(conn, "old.example")) == 1
     conn.close()
 
 
