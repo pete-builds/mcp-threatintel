@@ -259,12 +259,18 @@ def test_a_full_window_that_missed_records_is_partial(conn, upstream, poll, sour
     assert row["last_success"] > hour_ago
 
 
-@pytest.mark.parametrize("days,missed", [(3, False), (30, True)])
-def test_an_outage_longer_than_threatfox_covers_is_a_gap(conn, upstream, days, missed):
+@pytest.mark.parametrize(
+    "poll,source,days,missed",
+    [
+        (poller.poll_threatfox, "threatfox", 3, False), (poller.poll_threatfox, "threatfox", 30, True),
+        (poller.poll_urlhaus, "urlhaus", 2, False), (poller.poll_urlhaus, "urlhaus", 4, True),
+    ],
+)
+def test_an_outage_longer_than_the_feed_covers_is_a_gap(conn, upstream, poll, source, days, missed):
     upstream["handler"] = _reply({"query_status": "no_result"})
-    db.update_feed_sync(conn, "threatfox", 0, started=(datetime.now(timezone.utc) - timedelta(days=days)).isoformat())
-    asyncio.run(poller.poll_threatfox(conn))
-    assert bool(_sync(conn, "threatfox")["last_gap"]) is missed
+    db.update_feed_sync(conn, source, 0, started=(datetime.now(timezone.utc) - timedelta(days=days)).isoformat())
+    asyncio.run(poll(conn))
+    assert bool(_sync(conn, source)["last_gap"]) is missed
 
 
 @pytest.mark.parametrize("age,state", [(1, "partial"), (31, "current")])

@@ -16,7 +16,7 @@ import logging
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
@@ -38,20 +38,26 @@ logger = logging.getLogger("threatintel.poller")
 DB_PATH = os.getenv("DB_PATH", "/data/threatintel.db")
 ABUSECH_API_KEY = os.getenv("ABUSECH_API_KEY", "")
 
-#: The most records these APIs return in one read.
+#: The most records these APIs return in one read. URLhaus also stops at 3 days.
 URLHAUS_WINDOW = 1000
+URLHAUS_REACH = timedelta(days=3)
 BAZAAR_WINDOW = 100
 
 #: Bounds one poll of a large subscription. The next poll continues from there.
 OTX_PAGES_PER_POLL = 100
 
 
-def _window_missed_some(conn, source: str, iocs: list[dict], limit: int) -> bool:
-    """Whether a "latest N records" feed published more than N since the last sync.
+def _window_missed_some(
+    conn, source: str, iocs: list[dict], limit: int, reach: timedelta | None = None
+) -> bool:
+    """Whether a "latest N records" feed published records that this read missed.
 
-    True when the window is full and its oldest record is newer than that sync.
+    True when the window is full and its oldest record is newer than the last
+    sync, or when that sync is further back than the feed reaches.
     """
     last = parse_time(get_last_success(conn, source))
+    if last and reach and datetime.now(timezone.utc) - last > reach:
+        return True
     # MalwareBazaar gives up to three rows, one per hash, for one record.
     records = {ioc["raw_json"]: parse_time(normalize_ts(ioc["first_seen"])) for ioc in iocs}
     dates = [when for when in records.values() if when]
@@ -59,7 +65,7 @@ def _window_missed_some(conn, source: str, iocs: list[dict], limit: int) -> bool
 
 
 def _record_sync(conn, source: str, added: int, started: str, gap: bool) -> None:
-    note = "The feed published more than one read returns, so some records were missed" if gap else None
+    note = "The feed published records that one read cannot return, so some were missed" if gap else None
     if gap:
         logger.warning("%s: %s", source, note)
     update_feed_sync(conn, source, added, status="partial" if gap else "ok", error=note, started=started, gap=gap)
@@ -71,7 +77,7 @@ async def poll_urlhaus(conn):
     try:
         client = URLhausClient(api_key=ABUSECH_API_KEY)
         iocs = await client.get_recent(limit=URLHAUS_WINDOW)
-        gap = _window_missed_some(conn, "urlhaus", iocs, URLHAUS_WINDOW)
+        gap = _window_missed_some(conn, "urlhaus", iocs, URLHAUS_WINDOW, URLHAUS_REACH)
         added = 0
         for ioc in iocs:
             upsert_ioc(conn, **ioc)
