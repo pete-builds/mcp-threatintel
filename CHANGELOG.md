@@ -46,12 +46,18 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
 ### Fixed
 
+- URLhaus and MalwareBazaar return only their latest records. When more were
+  published since the last sync, some were lost without a word. The feed is now
+  `partial`, and stays so for 30 days, because later syncs do not bring them back.
+- Calls that arrived together could break an API's rate limit.
 - `search_pulses` applied `tags` after its limit, so it missed matching pulses.
 - An empty or malformed reply from LeakCheck or HIBP is a failed lookup, not a
   clean result.
 
 ### Added
 
+- The poller container has a healthcheck: unhealthy when no feed has synced for
+  24 hours. Copy the `healthcheck` block from `docker-compose.yml`.
 - `get_evidence` returns the full record behind an `evidence_id`.
 - A labelled evaluation set in `tests/fixtures/evaluation.json`, run in CI.
 

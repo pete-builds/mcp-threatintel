@@ -41,6 +41,10 @@ STALE_AFTER_DAYS = {"ip": 30, "url": 30, "domain": 90, "hash": None}
 #: The poller runs hourly, so a day without a good sync is an outage.
 SYNC_MAX_AGE = timedelta(hours=24)
 
+#: How long a gap in a feed keeps its state at "partial". By then most of the
+#: missed listings would be stale.
+GAP_MATTERS_FOR = timedelta(days=30)
+
 MAX_OBSERVATIONS = 50
 
 ABSENCE = "Feeds list known threats. Absence is not evidence of safety."
@@ -289,6 +293,7 @@ def coverage(sources, feeds: dict[str, dict], now: datetime) -> list[dict]:
     for source in sources:
         feed = feeds.get(source) or {}
         success = parse_time(feed.get("last_success"))
+        gap = parse_time(feed.get("last_gap"))
         status = feed.get("status")
         if not feed:
             state = "never_synced"
@@ -300,6 +305,8 @@ def coverage(sources, feeds: dict[str, dict], now: datetime) -> list[dict]:
             state = "partial"
         elif not success or now - success > SYNC_MAX_AGE:
             state = "out_of_date"
+        elif gap and now - gap <= GAP_MATTERS_FOR:
+            state = "partial"
         else:
             state = "current"
         result.append({"source": source, "state": state, "last_success": iso(success)})

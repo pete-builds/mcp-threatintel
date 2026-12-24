@@ -61,9 +61,14 @@ services:
       - threatintel-data:/data
     networks:
       - threatintel-net
-    # The image's healthcheck probes the server's port, and the poller has none.
+    # Unhealthy when no feed has synced for 24 hours. The first run on a large
+    # cache from an older version can take a few minutes.
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-m", "mcp_threatintel.poller_health"]
+      interval: 5m
+      timeout: 10s
+      retries: 3
+      start_period: 15m
     entrypoint: ["mcp-threatintel-poller", "--loop", "--interval", "3600"]
 
 volumes:
