@@ -32,8 +32,9 @@ services:
     environment:
       - FASTMCP_HOST=0.0.0.0
       - FASTMCP_PORT=3707
-      # Only the poller calls abuse.ch, so blank its key here.
+      # Only the poller calls the feeds, so blank their keys here.
       - ABUSECH_API_KEY=
+      - OTX_API_KEY=
       - TZ=${TZ:-America/New_York}
     volumes:
       - threatintel-data:/data

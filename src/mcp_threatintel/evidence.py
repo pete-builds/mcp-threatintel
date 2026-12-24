@@ -139,7 +139,7 @@ def parse_time(value) -> datetime | None:
         return None
 
 
-def _iso(value) -> str | None:
+def iso(value) -> str | None:
     moment = parse_time(value)
     return moment.isoformat(timespec="seconds") if moment else None
 
@@ -207,9 +207,9 @@ def observe(row: dict, now: datetime) -> dict:
         "operator": _operator(row),
         "type": ioc_type or "other",
         "reference": _reference(source, row, raw),
-        "first_seen": _iso(row.get("first_seen")),
-        "last_seen": _iso(row.get("last_seen")),
-        "retrieved_at": _iso(row.get("retrieved_at") or row.get("created_at")),
+        "first_seen": iso(row.get("first_seen")),
+        "last_seen": iso(row.get("last_seen")),
+        "retrieved_at": iso(row.get("retrieved_at") or row.get("created_at")),
         "stale": stale,
         "source_confidence": confidence if isinstance(confidence, int) else None,
         "untrusted_text": {k: v for k, v in text.items() if v},
@@ -219,6 +219,59 @@ def observe(row: dict, now: datetime) -> dict:
     if raw.get("is_compromised") is True:
         observation["compromised_host"] = True
     return observation
+
+
+def observe_report(row: dict) -> dict:
+    """An OTX pulse as a whole, apart from any one indicator in it."""
+    text = {
+        "pulse_name": clean_text(row.get("pulse_name") or ""),
+        "description": clean_text(row.get("description") or "", 500),
+        "author": clean_text(row.get("author") or ""),
+        "adversary": clean_text(row.get("adversary") or ""),
+        "malware_families": _text_list(row.get("malware_families")),
+        "attack_ids": _text_list(row.get("attack_ids")),
+        "tags": _text_list(row.get("tags")),
+    }
+    return {
+        "evidence_id": make_evidence_id("otx", "", row["pulse_id"]),
+        "source": "otx",
+        "operator": _operator(row),
+        "type": "report",
+        "reference": _reference("otx", row, {}),
+        "first_seen": iso(row.get("first_seen")),
+        "last_seen": iso(row.get("last_seen")),
+        "retrieved_at": iso(row.get("retrieved_at")),
+        "untrusted_text": {k: v for k, v in text.items() if v},
+    }
+
+
+KEV_PAGE = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+
+
+def observe_vulnerability(row: dict, read_at: str | None) -> dict:
+    """A KEV entry. Every sync reads the whole catalog, so it is as fresh as the last one."""
+    cve = str(row["cve_id"])
+    text = {
+        "vendor": clean_text(row.get("vendor") or ""),
+        "product": clean_text(row.get("product") or ""),
+        "name": clean_text(row.get("vulnerability_name") or ""),
+        "description": clean_text(row.get("description") or "", 1000),
+        "notes": clean_text(row.get("notes") or "", 1000),
+    }
+    known = re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,19}", cve)
+    return {
+        "evidence_id": make_evidence_id("cisa_kev", cve, cve),
+        "source": "cisa_kev",
+        "operator": "cisa",
+        "type": "cve",
+        "indicator": cve if known else None,
+        "reference": f"{KEV_PAGE}?search_api_fulltext={cve}" if known else KEV_PAGE,
+        "date_added": iso(row.get("date_added")),
+        "due_date": iso(row.get("due_date")),
+        "ransomware_use_known": str(row.get("known_ransomware")).lower() == "known",
+        "retrieved_at": iso(read_at),
+        "untrusted_text": {k: v for k, v in text.items() if v},
+    }
 
 
 def newest_first(observations: list[dict]) -> list[dict]:
@@ -249,11 +302,14 @@ def coverage(sources, feeds: dict[str, dict], now: datetime) -> list[dict]:
             state = "out_of_date"
         else:
             state = "current"
-        result.append({"source": source, "state": state, "last_success": _iso(success)})
+        result.append({"source": source, "state": state, "last_success": iso(success)})
     return result
 
 
-def absence_status(covered: list[dict]) -> tuple[str, list[str]]:
+def absence_status(
+    covered: list[dict],
+    none_found: str = "Every source that lists this type of indicator is current, and none lists it",
+) -> tuple[str, list[str]]:
     """What "nothing found" is worth, given what could be read."""
     asked = [c for c in covered if c["state"] != "not_configured"]
     gaps = [c for c in asked if c["state"] != "current"]
@@ -262,7 +318,7 @@ def absence_status(covered: list[dict]) -> tuple[str, list[str]]:
         return "provider_unavailable", reasons or ["No source for this query is configured"]
     if gaps:
         return "insufficient_evidence", reasons
-    return "no_known_match", ["Every source that lists this type of indicator is current, and none lists it"]
+    return "no_known_match", [none_found]
 
 
 # --- Assessment ------------------------------------------------------------

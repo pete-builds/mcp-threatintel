@@ -20,10 +20,35 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
   | `urls_on_host`, `urls_on_host_truncated` | `related`, `related_truncated` |
   | `tags`, `malware_family`, `threat_type` | the same names under `untrusted_text` |
 
+- **Breaking:** every other tool answers in the same form: `status`, `reasons`,
+  `observations`, `coverage` and `limitations`.
+
+  | Tool | Before | Now |
+  |---|---|---|
+  | `search_threats` | `iocs`, `pulses`, `vulnerabilities` | one `observations` list, told apart by `type` |
+  | `get_recent_threats` | `iocs`, `summary` | `observations`, `indicator_counts` |
+  | `lookup_cve` | `found` | `status` |
+  | `search_pulses` | `pulses` | `observations` |
+  | `get_feed_status` | `feeds`, `database_stats` | `coverage`, `cache` |
+  | `check_breach`, `check_domain_breaches` | `results`, `found` | `observations`, `observations_total` |
+  | `check_email_breaches` | `breaches`, `breach_count` | `observations`, `observations_total` |
+  | all breach tools | `available: false`, `error` | `status: provider_unavailable`, `reasons` |
+
+- `search_threats` applies `days` and `source` to pulses and CVEs too, and
+  `older_matches` says when the window hides something. Searches return at most
+  25 records of each kind.
+- `get_recent_threats` includes OTX pulses and new KEV entries.
+- `days` must be 1 to 3650 and `hours` 1 to 168. Other values are refused.
 - An `ip:port` lookup also finds a listing of the bare IP, and `http://host`
   finds `http://host/`.
 - Upstream records are stored as JSON. The poller converts older rows on its
   first run.
+
+### Fixed
+
+- `search_pulses` applied `tags` after its limit, so it missed matching pulses.
+- An empty or malformed reply from LeakCheck or HIBP is a failed lookup, not a
+  clean result.
 
 ### Added
 

@@ -41,7 +41,7 @@ Every indicator lookup returns one envelope, version 1:
 
 The first rule that applies wins. Code decides, never a model.
 
-These statuses are for indicator lookups only. CVE, breach and search tools share `query`, `observations`, `coverage` and `limitations`, but not this table: a KEV entry is not "suspicious", and a breach is not "malicious". Their statuses are decided with 0.5.0 and 0.6.0.
+These statuses are for indicator lookups only. A KEV entry is not "suspicious", and a breach is not "malicious". So CVE, breach and search tools share the fields, and use `found`, `no_known_match`, `insufficient_evidence`, `provider_unavailable` and `query_failed`. `get_feed_status` answers `current` or `degraded`.
 
 | Status | Rule |
 |---|---|
@@ -74,6 +74,7 @@ These statuses are for indicator lookups only. CVE, breach and search tools shar
 - `observations_total`, because at most 50 observations are returned.
 - An indicator that is a URL sits under `untrusted_text`, because its path is free text.
 - `reference` is built from a checked record id, never copied from the feed.
+- Breach answers are never stored, so their records have no `evidence_id`.
 - `get_evidence` answers `found`, `not_in_cache` or `query_failed`.
 
 ### Evidence identifier

@@ -75,13 +75,19 @@ def find_evidence(conn: sqlite3.Connection, evidence_id: str, now: datetime) -> 
         return ev.envelope(query, "query_failed", ["Not an evidence id. One looks like threatfox:6f1c9a0b2d3e4f50"])
     if not db.evidence_is_indexed(conn):
         return ev.envelope(query, "query_failed", ["The poller is still indexing the cache. Try again later"])
-    row = db.row_by_evidence_id(conn, evidence_id)
+    if evidence_id.startswith("cisa_kev:"):
+        row = db.vulnerability_by_evidence_id(conn, evidence_id)
+        observation = row and ev.observe_vulnerability(row, db.get_last_success(conn, "cisa_kev"))
+    elif row := db.row_by_evidence_id(conn, evidence_id):
+        observation = ev.observe(row, now)
+    else:
+        row = evidence_id.startswith("otx:") and db.report_by_evidence_id(conn, evidence_id)
+        observation = row and ev.observe_report(row)
     if not row:
         return ev.envelope(query, "not_in_cache", ["No cached record has this id. The source may have replaced it"])
 
     record = ev.parse_record(row.get("record") or row.get("raw_json"))
     if isinstance(record.get("indicators"), list):  # A pulse can hold thousands.
         record["indicators"] = f"{len(record['indicators'])} indicators, left out"
-    observation = ev.observe(row, now)
     observation["untrusted_text"]["record"] = ev.clean_record(record)
     return ev.envelope(query, "found", [], observations=[observation], limitations=[])

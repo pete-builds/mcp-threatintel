@@ -45,6 +45,8 @@ class LeakCheckClient(BaseClient):
             # A refusal can also arrive as HTTP 200.
             if data.get("success") is False:
                 reason = "the query was refused"
+            elif "found" not in data:
+                reason = "unreadable reply"
         except httpx.HTTPError as exc:
             reason = self.failure_reason(exc)
         if reason:

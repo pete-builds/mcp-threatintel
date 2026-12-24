@@ -62,5 +62,5 @@ async def test_check_breach_without_key_returns_error_envelope(monkeypatch):
     # Force the unconfigured path regardless of local env.
     monkeypatch.setattr(server, "_leakcheck", None)
     out = json.loads(await _call(server.check_breach)("test@example.com"))
-    assert "error" in out
-    assert "LeakCheck" in out["error"]
+    assert out["status"] == "provider_unavailable"
+    assert "LeakCheck" in out["reasons"][0]

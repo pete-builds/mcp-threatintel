@@ -459,13 +459,30 @@ def evidence_is_indexed(conn: sqlite3.Connection) -> bool:
 
 
 def row_by_evidence_id(conn: sqlite3.Connection, evidence_id: str) -> dict | None:
-    """The cached row with this evidence id."""
+    """The cached indicator row with this evidence id."""
     if evidence_id.startswith("otx:"):
         select = _PULSE_LISTING.replace("p.pulse_id,", "p.pulse_id, p.raw_json AS record,", 1)
         row = conn.execute(f"{select} pi.evidence_id = ?", (evidence_id,)).fetchone()
     else:
         row = conn.execute("SELECT * FROM iocs WHERE evidence_id = ?", (evidence_id,)).fetchone()
     return dict(row) if row else None
+
+
+def report_by_evidence_id(conn: sqlite3.Connection, evidence_id: str) -> dict | None:
+    """The whole pulse with this evidence id. Few thousand pulses, so no index."""
+    for (pulse_id,) in conn.execute("SELECT pulse_id FROM pulses").fetchall():
+        if make_evidence_id("otx", "", pulse_id) == evidence_id:
+            select = _REPORT.replace("p.pulse_id,", "p.pulse_id, p.raw_json AS record,", 1)
+            return dict(conn.execute(f"{select} WHERE p.pulse_id = ?", (pulse_id,)).fetchone())
+    return None
+
+
+def vulnerability_by_evidence_id(conn: sqlite3.Connection, evidence_id: str) -> dict | None:
+    """The KEV entry with this evidence id."""
+    for (cve,) in conn.execute("SELECT cve_id FROM vulnerabilities").fetchall():
+        if make_evidence_id("cisa_kev", cve, cve) == evidence_id:
+            return lookup_cve(conn, cve)
+    return None
 
 
 def lookup_urls_on_host(conn: sqlite3.Connection, host: str, limit: int = 20) -> tuple[list[dict], bool]:
@@ -495,100 +512,120 @@ def lookup_indicator_in_pulses(conn: sqlite3.Connection, indicator: str) -> list
     return _match_indicator(conn, _PULSE_LISTING, "pi.indicator", indicator)
 
 
-def search_iocs_fts(conn: sqlite3.Connection, query: str, source: str = "", days: int = 30) -> list[dict]:
+def search_iocs_fts(
+    conn: sqlite3.Connection, query: str, source: str = "", days: int = 30, limit: int = 50, now: datetime | None = None
+) -> list[dict]:
     """Full-text search across IOCs."""
-    query = fts_query(query)
-    if not query:
-        return []
-    cutoff = _days_ago(days)
-    if source:
-        rows = conn.execute(
-            """SELECT i.* FROM iocs i
-               JOIN iocs_fts f ON i.id = f.rowid
-               WHERE iocs_fts MATCH ? AND i.source = ? AND i.last_seen >= ?
-               ORDER BY rank LIMIT 50
-            """,
-            (query, source, cutoff),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """SELECT i.* FROM iocs i
-               JOIN iocs_fts f ON i.id = f.rowid
-               WHERE iocs_fts MATCH ? AND i.last_seen >= ?
-               ORDER BY rank LIMIT 50
-            """,
-            (query, cutoff),
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return _search_iocs(conn, query, source, "i.last_seen >= ?", _days_ago(days, now), limit)
 
 
-def search_pulses_fts(conn: sqlite3.Connection, query: str, tags: str = "") -> list[dict]:
-    """Full-text search across OTX pulses."""
+def has_older_iocs(conn: sqlite3.Connection, query: str, source: str, days: int, now: datetime) -> bool:
+    """Whether the window hides a match, so that "none" does not read as "never"."""
+    older = "(i.last_seen < ? OR i.last_seen IS NULL)"
+    return bool(_search_iocs(conn, query, source, older, _days_ago(days, now), 1, order=""))
+
+
+def _search_iocs(conn, query, source, window, cutoff, limit, order="ORDER BY rank, i.id") -> list[dict]:
     query = fts_query(query)
     if not query:
         return []
     rows = conn.execute(
-        """SELECT p.* FROM pulses p
-           JOIN pulses_fts f ON p.rowid = f.rowid
-           WHERE pulses_fts MATCH ?
-           ORDER BY rank LIMIT 30
-        """,
-        (query,),
+        f"""SELECT i.* FROM iocs i JOIN iocs_fts f ON i.id = f.rowid
+            WHERE iocs_fts MATCH ? AND (? = '' OR i.source = ?) AND {window} {order} LIMIT ?""",
+        (query, source, source, cutoff, limit),
     ).fetchall()
-    results = [dict(r) for r in rows]
-    if tags:
-        tag_list = [t.strip().lower() for t in tags.split(",")]
-        results = [
-            r for r in results
-            if any(t in (r.get("tags") or "").lower() for t in tag_list)
-        ]
-    return results
+    return [dict(r) for r in rows]
 
 
-def search_vulns_fts(conn: sqlite3.Connection, query: str) -> list[dict]:
+#: A pulse as a report. raw_json is left out: it can hold thousands of indicators.
+_REPORT = """SELECT p.pulse_id, 'otx' AS source, p.name AS pulse_name, p.description, p.author,
+    p.adversary, p.tags, p.malware_families, p.attack_ids, p.references_list,
+    p.created AS first_seen, p.modified AS last_seen,
+    COALESCE(p.retrieved_at, p.created_at) AS retrieved_at FROM pulses p"""
+
+
+def search_pulses_fts(
+    conn: sqlite3.Connection, query: str, tags: str = "", days: int | None = None, limit: int = 30, now: datetime | None = None
+) -> list[dict]:
+    """Full-text search across OTX pulses. Any one of ``tags`` is enough."""
+    query = fts_query(query)
+    if not query:
+        return []
+    wanted = [t.strip().lower() for t in tags.split(",") if t.strip()]
+    tagged = " OR ".join(["instr(lower(p.tags), ?)"] * len(wanted)) or "1"
+    rows = conn.execute(
+        f"""{_REPORT} JOIN pulses_fts f ON p.rowid = f.rowid
+            WHERE pulses_fts MATCH ? AND ({tagged}) AND COALESCE(p.modified, '') >= ?
+            ORDER BY rank, p.pulse_id LIMIT ?""",
+        (query, *wanted, "" if days is None else _days_ago(days, now)[:19], limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def search_vulns_fts(
+    conn: sqlite3.Connection, query: str, days: int | None = None, limit: int = 30, now: datetime | None = None
+) -> list[dict]:
     """Full-text search across CISA KEV vulnerabilities."""
     query = fts_query(query)
     if not query:
         return []
     rows = conn.execute(
-        """SELECT v.* FROM vulnerabilities v
-           JOIN vulns_fts f ON v.rowid = f.rowid
-           WHERE vulns_fts MATCH ?
-           ORDER BY rank LIMIT 30
-        """,
-        (query,),
+        """SELECT v.* FROM vulnerabilities v JOIN vulns_fts f ON v.rowid = f.rowid
+           WHERE vulns_fts MATCH ? AND COALESCE(v.date_added, '') >= ?
+           ORDER BY rank, v.cve_id LIMIT ?""",
+        (query, "" if days is None else _days_ago(days, now)[:10], limit),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_recent_iocs(conn: sqlite3.Connection, source: str = "", hours: int = 24) -> list[dict]:
-    """Get IOCs from the last N hours."""
-    cutoff = _hours_ago(hours)
-    if source:
-        rows = conn.execute(
-            "SELECT * FROM iocs WHERE source = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT 100",
-            (source, cutoff),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT * FROM iocs WHERE last_seen >= ? ORDER BY last_seen DESC LIMIT 100",
-            (cutoff,),
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_recent_summary(conn: sqlite3.Connection, hours: int = 24) -> dict:
-    """Get summary stats for recent IOCs."""
-    cutoff = _hours_ago(hours)
+def get_recent_iocs(
+    conn: sqlite3.Connection, source: str = "", hours: int = 24, limit: int = 100, now: datetime | None = None
+) -> list[dict]:
+    """Get IOCs from the last N hours, newest first."""
+    # Two queries: "? = '' OR source = ?" would keep SQLite from using the index.
+    only = "source = ? AND " if source else ""
     rows = conn.execute(
-        """SELECT source, COUNT(*) as count,
-           GROUP_CONCAT(DISTINCT malware_family) as families
-           FROM iocs WHERE last_seen >= ?
-           GROUP BY source
-        """,
-        (cutoff,),
+        f"SELECT * FROM iocs WHERE {only}last_seen >= ? ORDER BY last_seen DESC, id LIMIT ?",
+        (*([source] if source else []), _hours_ago(hours, now), limit),
     ).fetchall()
-    return {r["source"]: {"count": r["count"], "families": r["families"]} for r in rows}
+    return [dict(r) for r in rows]
+
+
+def get_recent_pulses(conn: sqlite3.Connection, hours: int, limit: int, now: datetime) -> list[dict]:
+    """Get OTX pulses changed in the last N hours, newest first."""
+    rows = conn.execute(
+        f"{_REPORT} WHERE p.modified >= ? ORDER BY p.modified DESC, p.pulse_id LIMIT ?",
+        (_hours_ago(hours, now)[:19], limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_recent_vulns(conn: sqlite3.Connection, hours: int, limit: int, now: datetime) -> list[dict]:
+    """Get KEV entries added in the last N hours. CISA gives only a date, so by whole days."""
+    rows = conn.execute(
+        "SELECT * FROM vulnerabilities WHERE date_added >= ? ORDER BY date_added DESC, cve_id LIMIT ?",
+        (_hours_ago(hours, now)[:10], limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_recent_summary(
+    conn: sqlite3.Connection, hours: int = 24, source: str = "", now: datetime | None = None
+) -> dict:
+    """Count recent IOCs by source, with the ten most common malware families."""
+    rows = conn.execute(
+        """SELECT source, malware_family, COUNT(*) AS count FROM iocs
+           WHERE last_seen >= ? AND (? = '' OR source = ?)
+           GROUP BY source, malware_family ORDER BY source, count DESC, malware_family""",
+        (_hours_ago(hours, now), source, source),
+    ).fetchall()
+    summary = {}
+    for r in rows:
+        entry = summary.setdefault(r["source"], {"count": 0, "families": []})
+        entry["count"] += r["count"]
+        if r["malware_family"] and len(entry["families"]) < 10:
+            entry["families"].append(r["malware_family"])
+    return summary
 
 
 def lookup_cve(conn: sqlite3.Connection, cve_id: str) -> dict | None:
@@ -788,9 +825,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _days_ago(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+def _days_ago(days: int, now: datetime | None = None) -> str:
+    return _hours_ago(days * 24, now)
 
 
-def _hours_ago(hours: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+def _hours_ago(hours: int, now: datetime | None = None) -> str:
+    return ((now or datetime.now(timezone.utc)) - timedelta(hours=hours)).isoformat(timespec="seconds")
