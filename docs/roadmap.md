@@ -21,7 +21,7 @@ Pull requests #61, #62 and #64, then a release.
 - `get_evidence` returns the record behind an `evidence_id`.
 - `search_darkweb` is removed, because it cannot work.
 - Bounds on every numeric argument, a lock in the client rate limiter, and `days` and `source` applied to every part of `search_threats`.
-- `raw_json` is JSON, and the release workflow creates a GitHub Release.
+- `raw_json` is JSON.
 - URLhaus and MalwareBazaar report `partial` when a full window means records may be missing.
 - The server container turns unhealthy when no feed has synced for 24 hours.
 

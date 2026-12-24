@@ -22,6 +22,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The release PR sets the version everywhere, because branch protection
+      # stops this workflow from pushing to main. Checked before anything is
+      # published, so the Compose example can never lag the image again.
+      - name: Check that every version matches the tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/check_release_version.py "${REF_NAME#v}" "ghcr.io/${REPO}"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
@@ -66,26 +75,12 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
-      - name: Bump docker-compose.yml example on main
-        # Artifacts are already built and published from the tag above. Sync the
-        # default branch so the public compose example points at the released
-        # image tag. Done after the build (cannot affect the published image)
-        # and on a fresh checkout of main (the tag is a detached HEAD).
+      - name: Create the GitHub release
         env:
+          GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           VERSION="${REF_NAME#v}"
-          git fetch origin main
-          git checkout main
-          sed -i -E "s|(ghcr\.io/${REPO}:)[0-9]+\.[0-9]+\.[0-9]+|\1${VERSION}|" docker-compose.yml
-          if git diff --quiet docker-compose.yml; then
-            echo "compose example already on ${VERSION}, nothing to bump"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docker-compose.yml
-          git commit -m "release: bump compose example to ${VERSION} [skip ci]"
-          git push origin main
+          awk -v v="$VERSION" '/^## /{p = ($2 == v)} p' CHANGELOG.md > notes.md
+          gh release create "$REF_NAME" --verify-tag --title "$REF_NAME" --notes-file notes.md

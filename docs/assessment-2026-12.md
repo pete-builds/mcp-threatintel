@@ -19,7 +19,7 @@ Severity is a judgment about this project, not a CVSS score. "Reproduced" means 
 | 3 | High | A bare IP missed ThreatFox C2 servers, cached as `ip:port` | Reproduced | Fixed, #62 |
 | 4 | High | A feed refusal sent as HTTP 200 was recorded as a good sync | Reproduced | Fixed, #62 |
 | 5 | High | One failed OTX poll skipped its window for good; only page 1 was read | Reproduced | Fixed, #62 |
-| 6 | High | The Compose file runs 0.3.0, which starts without a token, while the README says a token is mandatory | 0.4.0 was never tagged | Open until 0.4.0 is released |
+| 6 | High | The Compose file runs 0.3.0, which starts without a token, while the README says a token is mandatory | 0.4.0 was never tagged | Fixed in 0.4.0. The release step that updates this tag had been blocked by branch protection |
 | 7 | Medium | Breach results returned hashes whole and part of each password | Reproduced; 4 of 5 characters of a short password | Fixed, #61 |
 | 8 | Medium | Looked-up addresses were logged, by this code and by `httpx` | Reproduced | Fixed, #61 |
 | 9 | Medium | Compose published on every interface; the poller held every secret | `docker-compose.yml` | Fixed, #61 |
@@ -34,7 +34,7 @@ Severity is a judgment about this project, not a CVSS score. "Reproduced" means 
 | 18 | Low | One shared token: no per-client identity, scopes or audit trail | `build_auth_provider` | Accepted for a single operator |
 | 19 | Low | The container reports healthy when every feed is failing | `healthcheck.py` | Open |
 | 20 | Low | `raw_json` for abuse.ch and KEV holds a Python `repr`, not JSON | `str(record)` | Open |
-| 21 | Low | The release workflow publishes an image but no GitHub Release, so the page shows v0.2.0 as latest | `release.yml` | Open |
+| 21 | Low | The release workflow publishes an image but no GitHub Release, so the page showed v0.2.0 as latest | `release.yml` | Fixed after 0.4.0 |
 | 22 | High | A domain or IP serving a listed URL came back empty | Reproduced | Fixed, #64 |
 | 23 | Medium | A LeakCheck refusal sent as HTTP 200 read as nothing found | Reproduced | Fixed, #64 |
 | 24 | Medium | Feeds are read in fixed windows: 1,000 URLs, 100 samples, 1 day. Overflow or an outage left a gap marked `ok` | `poller.py` | ThreatFox fixed, #64. URLhaus and MalwareBazaar open |
@@ -44,7 +44,7 @@ Findings 22 to 25 came from an independent review of this document.
 
 ### Corrections to earlier assumptions
 
-- **The Compose tag is not a stale reference.** `release.yml` bumps it on each tag. 0.3.0 is the newest image that exists. The fix is to release, not to edit the line.
+- **The Compose tag is not a stale reference.** 0.3.0 was the newest image that existed, so the fix was to release. That release then showed a second fault: `release.yml` could no longer push the new tag to `main`. The release PR now sets it, and the workflow refuses to publish if any version disagrees.
 - **The README was wrong, not the Compose file.** It claimed host networking. Compose uses a bridge network.
 - **Hashing outside the server but still passing the hash to a tool would not be enough.** A full SHA-1 of a weak password can be cracked offline. The check is now a terminal command.
 

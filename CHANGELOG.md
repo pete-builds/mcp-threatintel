@@ -4,6 +4,21 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
+## 0.4.1 (2026-12-24)
+
+### Fixed
+
+- 0.4.0 could fail to start on a large cache. The server converted every cached
+  row before it opened its port, which took minutes on a million rows, so the
+  health check failed. The poller now does this on its first run, and the server
+  starts at once. Until that run ends, a few older rows can still be missed on
+  letter case.
+- The Compose file names the released image. The release step that did this was
+  blocked by branch protection, so the file still named 0.3.0. The release now
+  stops before publishing if any version disagrees.
+
+Upgrade both containers together: `docker compose pull && docker compose up -d`.
+
 ## 0.4.0 (2026-12-24)
 
 ### Breaking
@@ -51,7 +66,7 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 - `lookup_ioc` missed ThreatFox C2 servers when given a bare IP, because they
   are cached as `ip:port`. It also missed on letter case, surrounding spaces and
   defanged input such as `evil[.]example`. All of these now match.
-  Indicators already in the cache are normalised once, on the first start.
+  Indicators already in the cache are normalised once.
 - `lookup_ioc` on a domain or IP now also returns listed URLs on that host, in
   `urls_on_host`. Before, a host serving URLhaus malware came back empty.
 - After an outage, ThreatFox is asked for up to 7 missed days, not only 1.
