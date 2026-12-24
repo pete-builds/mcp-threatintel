@@ -70,7 +70,7 @@ These statuses are for indicator lookups only. CVE, breach and search tools shar
 ### Added while building it
 
 - `operator` on each observation, so the independence rule can be checked.
-- `related`: listed URLs on a host, or listings of a URL's host. They add a reason and never change the status.
+- `related`: listed URLs on a host, or listings of a URL's host. They add a reason and never change the status. `related_coverage` says which feeds could supply them.
 - `observations_total`, because at most 50 observations are returned.
 - An indicator that is a URL sits under `untrusted_text`, because its path is free text.
 - `reference` is built from a checked record id, never copied from the feed.

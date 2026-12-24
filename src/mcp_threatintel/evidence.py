@@ -262,7 +262,7 @@ def absence_status(covered: list[dict]) -> tuple[str, list[str]]:
         return "provider_unavailable", reasons or ["No source for this query is configured"]
     if gaps:
         return "insufficient_evidence", reasons
-    return "no_known_match", ["Every relevant source is current and none lists it"]
+    return "no_known_match", ["Every source that lists this type of indicator is current, and none lists it"]
 
 
 # --- Assessment ------------------------------------------------------------

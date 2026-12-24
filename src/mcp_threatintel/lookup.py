@@ -38,6 +38,13 @@ def look_up_indicator(conn: sqlite3.Connection, value: str, now: datetime) -> di
         note = "Listed URLs exist on this host. That does not make the whole host malicious"
     if related:
         reasons.append(note)
+    # An empty "related" needs the same honesty as an empty answer.
+    related_kind = ev.kind_of(indicator_type(host or "")) if ioc_type == "url" else "url"
+    related_covered = ev.coverage(ev.SOURCES_FOR.get(related_kind, ()), feeds, now) if host else []
+    gaps = [c for c in related_covered if c["state"] not in ("current", "not_configured")]
+    if gaps:
+        states = ", ".join(f"{c['source']}: {c['state']}" for c in gaps)
+        reasons.append(f"Related listings may be missing, no complete, current answer from {states}")
 
     limitations = [ev.ABSENCE, ev.CACHE_SCOPE]
     if any(o["source"] == "otx" for o in listed):
@@ -50,6 +57,7 @@ def look_up_indicator(conn: sqlite3.Connection, value: str, now: datetime) -> di
         observations_total=len(listed),
         related=ev.newest_first(related)[:MAX_RELATED],
         related_truncated=more or len(related) > MAX_RELATED,
+        related_coverage=related_covered,
         coverage=covered,
         limitations=limitations,
     )
