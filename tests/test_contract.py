@@ -227,6 +227,31 @@ def test_feed_status_is_current_when_every_feed_is(cache):
     assert out["cache"]["pulses"] == 40
 
 
+def test_a_full_page_of_matches_still_says_what_the_window_hides(cache):
+    with db.connect(cache) as conn:
+        conn.execute("UPDATE pulses SET modified = '2020-01-01T00:00:00' WHERE pulse_id = 'a0'")
+        conn.commit()
+    out = _call("search_threats", query="report", source="otx")
+    assert (len(out["observations"]), out["truncated"], out["older_matches"]) == (25, True, True)
+
+
+def test_records_the_index_does_not_hold_yet_are_not_called_absent(cache):
+    with db.connect(cache) as conn:
+        db.upsert_pulse(conn, dict.fromkeys(
+            ("description", "author", "created", "tags", "tlp", "references_list", "adversary",
+             "targeted_countries", "malware_families", "attack_ids", "raw_json"), "",
+        ) | {"pulse_id": "new", "name": "brandnew", "modified": _ago(hours=1)})
+        db.update_feed_sync(conn, "otx", 1)
+        for name in ("search_pulses", "search_threats"):
+            out = _call(name, query="brandnew")
+            assert out["status"] == "insufficient_evidence" and "index" in out["reasons"][0]
+        # A feed that added nothing leaves the index complete.
+        assert _call("search_threats", query="brandnew", source="threatfox")["status"] == "no_known_match"
+        db.rebuild_fts(conn)
+    assert _call("search_pulses", query="brandnew")["status"] == "found"
+    assert _call("search_pulses", query="absent")["status"] == "no_known_match"
+
+
 # --- CVE -------------------------------------------------------------------
 
 

@@ -36,7 +36,14 @@ def _feeds(conn: sqlite3.Connection) -> dict[str, dict]:
     return {f["source"]: f for f in db.get_feed_status(conn)}
 
 
-def _answer(query, groups, feeds, sources, now, none_found, notes=(), **extra) -> dict:
+def _index_is_behind(feeds: dict[str, dict], sources) -> bool:
+    """Whether a feed added records that a text search cannot find yet."""
+    built = ev.parse_time((feeds.get(db.SEARCH_INDEX) or {}).get("last_success"))
+    added = [ev.parse_time(feeds[s]["last_sync"]) for s in sources if s in feeds and feeds[s]["records_added"]]
+    return any(not built or not when or when > built for when in added)
+
+
+def _answer(query, groups, feeds, sources, now, none_found, notes=(), text_search=False, **extra) -> dict:
     """Turn up to three lists of rows into one answer.
 
     Each list holds one row more than is returned, to show that more exist.
@@ -52,6 +59,10 @@ def _answer(query, groups, feeds, sources, now, none_found, notes=(), **extra) -
     if kept:
         gaps = [c for c in covered if c["state"] not in ("current", "not_configured")]
         status, reasons = "found", reasons if gaps else []
+    if text_search and _index_is_behind(feeds, sources):
+        if status == "no_known_match":
+            status, reasons = "insufficient_evidence", []
+        reasons = [*reasons, "The search index is being rebuilt, so the newest records may be missing. Try again soon"]
     limitations = [ev.ABSENCE, ev.CACHE_SCOPE]
     if pulses:
         limitations.append(ev.COMMUNITY)
@@ -84,15 +95,15 @@ def search(conn: sqlite3.Connection, text: str, now: datetime, source: str = "",
         older = db.has_older_iocs(conn, text, feed, days, now)
     if not feed or feed == "otx":
         pulses = db.search_pulses_fts(conn, text, days=days, limit=n, now=now)
-        older = older or len(pulses) < len(db.search_pulses_fts(conn, text, limit=n))
+        older = older or bool(db.search_pulses_fts(conn, text, days=days, limit=1, now=now, older=True))
     if not feed or feed == "cisa_kev":
         vulns = db.search_vulns_fts(conn, text, days=days, limit=n, now=now)
-        older = older or len(vulns) < len(db.search_vulns_fts(conn, text, limit=n))
+        older = older or bool(db.search_vulns_fts(conn, text, days=days, limit=1, now=now, older=True))
     notes = [f"Matches older than {days} days exist. Raise days to see them"] if older else []
     return _answer(
         query, (iocs, pulses, vulns), _feeds(conn), sources, now,
         f"Every searched source is current, and none has a match in the last {days} days",
-        notes, older_matches=older,
+        notes, text_search=True, older_matches=older,
     )
 
 
@@ -102,7 +113,10 @@ def search_reports(conn: sqlite3.Connection, text: str, now: datetime, tags: str
     if not any(c.isalnum() for c in text):
         return ev.envelope(query, "query_failed", ["The query has no letter or digit, so nothing was searched"])
     pulses = db.search_pulses_fts(conn, text, tags=tags, limit=MAX_PER_KIND + 1)
-    return _answer(query, ([], pulses, []), _feeds(conn), ("otx",), now, "OTX is current, and no pulse matches")
+    return _answer(
+        query, ([], pulses, []), _feeds(conn), ("otx",), now,
+        "OTX is current, and no pulse matches", text_search=True,
+    )
 
 
 def recent(conn: sqlite3.Connection, source: str, now: datetime, hours: int = 24) -> dict:

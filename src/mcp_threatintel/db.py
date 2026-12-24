@@ -413,12 +413,20 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
     conn.commit()
 
 
+#: Kept beside the feeds in ``feed_sync``, because it has the same question: how old?
+SEARCH_INDEX = "search_index"
+
+
 def rebuild_fts(conn: sqlite3.Connection) -> None:
-    """Rebuild all FTS5 indexes after bulk inserts."""
+    """Rebuild all FTS5 indexes after bulk inserts, and record when.
+
+    Until this runs, a search cannot find what the feeds just added.
+    """
+    started = _now()
     conn.execute("INSERT INTO iocs_fts(iocs_fts) VALUES('rebuild')")
     conn.execute("INSERT INTO pulses_fts(pulses_fts) VALUES('rebuild')")
     conn.execute("INSERT INTO vulns_fts(vulns_fts) VALUES('rebuild')")
-    conn.commit()
+    update_feed_sync(conn, SEARCH_INDEX, 0, started=started)
 
 
 # --- Query helpers (used by MCP server) ---
@@ -545,9 +553,13 @@ _REPORT = """SELECT p.pulse_id, 'otx' AS source, p.name AS pulse_name, p.descrip
 
 
 def search_pulses_fts(
-    conn: sqlite3.Connection, query: str, tags: str = "", days: int | None = None, limit: int = 30, now: datetime | None = None
+    conn: sqlite3.Connection, query: str, tags: str = "", days: int | None = None, limit: int = 30,
+    now: datetime | None = None, older: bool = False,
 ) -> list[dict]:
-    """Full-text search across OTX pulses. Any one of ``tags`` is enough."""
+    """Full-text search across OTX pulses. Any one of ``tags`` is enough.
+
+    ``older`` finds what the window of ``days`` leaves out instead.
+    """
     query = fts_query(query)
     if not query:
         return []
@@ -555,7 +567,7 @@ def search_pulses_fts(
     tagged = " OR ".join(["instr(lower(p.tags), ?)"] * len(wanted)) or "1"
     rows = conn.execute(
         f"""{_REPORT} JOIN pulses_fts f ON p.rowid = f.rowid
-            WHERE pulses_fts MATCH ? AND ({tagged}) AND COALESCE(p.modified, '') >= ?
+            WHERE pulses_fts MATCH ? AND ({tagged}) AND COALESCE(p.modified, '') {'<' if older else '>='} ?
             ORDER BY rank, p.pulse_id LIMIT ?""",
         (query, *wanted, "" if days is None else _days_ago(days, now)[:19], limit),
     ).fetchall()
@@ -563,15 +575,16 @@ def search_pulses_fts(
 
 
 def search_vulns_fts(
-    conn: sqlite3.Connection, query: str, days: int | None = None, limit: int = 30, now: datetime | None = None
+    conn: sqlite3.Connection, query: str, days: int | None = None, limit: int = 30,
+    now: datetime | None = None, older: bool = False,
 ) -> list[dict]:
-    """Full-text search across CISA KEV vulnerabilities."""
+    """Full-text search across CISA KEV vulnerabilities. ``older`` as for pulses."""
     query = fts_query(query)
     if not query:
         return []
     rows = conn.execute(
-        """SELECT v.* FROM vulnerabilities v JOIN vulns_fts f ON v.rowid = f.rowid
-           WHERE vulns_fts MATCH ? AND COALESCE(v.date_added, '') >= ?
+        f"""SELECT v.* FROM vulnerabilities v JOIN vulns_fts f ON v.rowid = f.rowid
+           WHERE vulns_fts MATCH ? AND COALESCE(v.date_added, '') {'<' if older else '>='} ?
            ORDER BY rank, v.cve_id LIMIT ?""",
         (query, "" if days is None else _days_ago(days, now)[:10], limit),
     ).fetchall()
