@@ -46,6 +46,7 @@ dev = [
 [project.scripts]
 mcp-threatintel = "mcp_threatintel.server:main"
 mcp-threatintel-poller = "mcp_threatintel.poller:main"
+mcp-threatintel-check-password = "mcp_threatintel.password_check:main"
 
 [project.urls]
 Homepage = "https://github.com/pete-builds/mcp-threatintel"

@@ -1,6 +1,6 @@
 # mcp-threatintel
 
-A threat intelligence MCP server for [Claude Code](https://claude.com/claude-code). Gives Claude tools to look up IOCs, search threat feeds, check breached credentials, query CVEs, and search the dark web.
+A threat intelligence MCP server for [Claude Code](https://claude.com/claude-code). Gives Claude tools to look up IOCs, search threat feeds, check breach exposure, query CVEs, and search the dark web.
 
 Built with [FastMCP](https://github.com/jlowin/fastmcp) and SQLite. Feeds are synced locally by a background poller so lookups are fast and don't depend on external API availability.
 
@@ -19,7 +19,6 @@ Built with [FastMCP](https://github.com/jlowin/fastmcp) and SQLite. Feeds are sy
 | `check_breach` | Check LeakCheck for breached credentials by email, domain, username, or hash |
 | `check_domain_breaches` | Check all known breaches for a domain |
 | `search_darkweb` | Search Ahmia.fi's index of Tor hidden services |
-| `check_password_breach` | Check if a password has been exposed (HIBP k-anonymity, free, password never leaves machine) |
 | `check_email_breaches` | Check if an email is in any known breach via HIBP |
 | `get_latest_breach` | Get the most recently added breach from HIBP |
 
@@ -92,7 +91,8 @@ The server will not start over HTTP without it. See [Authentication](#authentica
 docker compose up -d
 ```
 
-This starts two containers:
+This starts two containers. The port is published on this machine only: see [Network exposure](#network-exposure) to serve others.
+
 - `mcp-threatintel`: the MCP server on port 3707. Needs `MCP_AUTH_TOKEN`.
 - `threatintel-poller`: background feed sync (runs every hour). Needs no token.
 
@@ -123,7 +123,7 @@ Or add it to your MCP client configuration:
 }
 ```
 
-Restart Claude Code. The 12 tools will show up as `mcp__threatintel__*`. A client that sends no header, or the wrong token, gets `401 Unauthorized` and no tools.
+Restart Claude Code. The 11 tools will show up as `mcp__threatintel__*`. A client that sends no header, or the wrong token, gets `401 Unauthorized` and no tools.
 
 ---
 
@@ -163,6 +163,30 @@ MCP_TRANSPORT=stdio DB_PATH=./threatintel.db mcp-threatintel
 
 ---
 
+## Network exposure
+
+Compose publishes the port on `127.0.0.1` only, so nothing else on your network can reach it. To serve other machines, set the host's LAN address in `.env`:
+
+```bash
+MCP_BIND_ADDR=<this host's LAN address>
+```
+
+Do not use `0.0.0.0`: it also opens the port on every VPN and bridge interface, and Docker's published ports bypass `ufw` rules. The server speaks plain HTTP, so on any network you do not fully trust the bearer token can be read in transit. Put a TLS reverse proxy (Caddy, nginx, Tailscale Serve) in front and leave the port on loopback.
+
+---
+
+## Checking a password
+
+There is no MCP tool for this. A password given to a tool has already passed through the model and the conversation history. Run the check in your own terminal instead:
+
+```bash
+docker exec -it mcp-threatintel mcp-threatintel-check-password
+```
+
+It prompts without echo and sends HIBP only the first five characters of the SHA-1 hash. Exit code 0 means not found, 1 means exposed, 2 means no answer.
+
+---
+
 ## API Keys
 
 ```bash
@@ -181,11 +205,11 @@ LEAKCHECK_API_KEY # $10/mo at https://leakcheck.io/
 
 ## Notes
 
-- `docker-compose.yml` uses `network_mode: host`. The MCP server binds to `0.0.0.0:3707`. If you're running this on a server (not just localhost), add a firewall rule to restrict access.
-- A bearer token is required for HTTP. See [Authentication](#authentication). The token is one layer, not the only one: keep the firewall rule too.
+- A bearer token is required for HTTP. See [Authentication](#authentication). The token is one layer, not the only one: keep the port off networks that do not need it.
 - The SQLite database is stored in a named Docker volume (`threatintel-data`). It persists across container restarts.
-- LeakCheck results redact most of the exposed password value. Only the first and last two characters are shown.
-- HIBP password checks use k-anonymity: only the first 5 characters of the SHA-1 hash are sent to the API. The full password never leaves the machine.
+- Breach results say which kinds of data were exposed, never the values. Passwords and hashes are reduced to `password_exposed` and `hash_exposed`, and accounts are masked (`a***@example.com`).
+- Lookups go to third parties: `check_breach` and `check_domain_breaches` send the query to LeakCheck, `check_email_breaches` sends the address to HIBP, and `search_darkweb` sends the search to Ahmia. The other tools read only the local cache. Queries are not written to the server log.
+- Feed text is written by third parties, attackers included. Treat it as data, never as instructions.
 
 ---
 

@@ -7,9 +7,14 @@ Rate limit: 3 req/sec on Pro API.
 
 import logging
 
+import httpx
+
 from .base import BaseClient
 
 logger = logging.getLogger("threatintel.leakcheck")
+
+#: Records returned per lookup. A domain query can match thousands of people.
+MAX_RECORDS = 50
 
 
 class LeakCheckClient(BaseClient):
@@ -34,28 +39,29 @@ class LeakCheckClient(BaseClient):
             Dict with match count and breach records.
         """
         params = {"query": query, "type": query_type}
-        data = await self.get("/api/v2/query/", params=params)
+        try:
+            data = await self.get("/api/v2/query/", params=params)
+        except httpx.HTTPError as exc:
+            reason = self.failure_reason(exc)
+            logger.warning("leakcheck: lookup failed: %s", reason)
+            return {
+                "query": query,
+                "type": query_type,
+                "available": False,
+                "error": f"LeakCheck lookup failed: {reason}. This is NOT a clean result.",
+            }
 
         found = data.get("found", 0)
-        results = data.get("result", [])
-        logger.info("leakcheck: query=%r type=%s found=%d", query, query_type, found)
+        results = data.get("result") or []
+        logger.info("leakcheck: lookup type=%s found=%d", query_type, found)
 
         return {
             "query": query,
             "type": query_type,
             "found": found,
-            "results": [
-                {
-                    "source": r.get("source", {}).get("name", "unknown"),
-                    "breach_date": r.get("source", {}).get("date"),
-                    "email": r.get("email"),
-                    "username": r.get("username"),
-                    "password": _redact_password(r.get("password")),
-                    "hash": r.get("hash"),
-                    "fields": r.get("fields", []),
-                }
-                for r in results
-            ],
+            "returned": min(len(results), MAX_RECORDS),
+            "truncated": len(results) > MAX_RECORDS,
+            "results": [_shape_record(r) for r in results[:MAX_RECORDS]],
         }
 
     async def lookup_domain(self, domain: str) -> dict:
@@ -70,8 +76,30 @@ class LeakCheckClient(BaseClient):
         return await self.lookup(domain, query_type="domain")
 
 
-def _redact_password(pw: str | None) -> str | None:
-    """Redact passwords to first 2 and last 2 chars for safety."""
-    if not pw or len(pw) < 5:
-        return "***" if pw else None
-    return f"{pw[:2]}{'*' * (len(pw) - 4)}{pw[-2:]}"
+def _shape_record(r: dict) -> dict:
+    """Say what was exposed, never the exposed values.
+
+    No part of a password or hash is returned: two characters at each end gave
+    away four characters of a five-character password, and a leaked hash can be
+    cracked offline. Built from an allowlist, so a new upstream field cannot
+    start leaking by itself.
+    """
+    source = r.get("source") or {}
+    return {
+        "source": source.get("name", "unknown"),
+        "breach_date": source.get("date"),
+        "account": _mask_account(r.get("email") or r.get("username")),
+        "password_exposed": bool(r.get("password")),
+        "hash_exposed": bool(r.get("hash")),
+        "exposed_fields": r.get("fields") or [],
+    }
+
+
+def _mask_account(account: str | None) -> str | None:
+    """Keep the first character and, for an email, the domain."""
+    if not account:
+        return None
+    local, at, domain = account.rpartition("@")
+    if not at:
+        local, domain = account, ""
+    return f"{local[:1]}***{at}{domain}"

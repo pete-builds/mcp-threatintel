@@ -4,7 +4,7 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
-## 0.4.0 (2026-11-09)
+## 0.4.0 (unreleased)
 
 ### Breaking
 
@@ -30,8 +30,38 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
   does not open the port: the server then exits with `Refusing to start
   streamable-http with no auth provider`.
 
+- **`check_password_breach` is removed.** It took the plaintext password as a
+  tool argument, so the password went through the model and the conversation
+  history before it was hashed. Use the `mcp-threatintel-check-password`
+  command in a terminal. If you ever used the tool with a real password, change
+  that password.
+- **Compose publishes the port on `127.0.0.1` only.** To keep serving other
+  machines, set `MCP_BIND_ADDR` in `.env` to the host's LAN address before you
+  upgrade. A setup that uses host networking is not affected.
+- **`check_breach` and `check_domain_breaches` no longer return `email`,
+  `username`, `password` or `hash`.** Records carry a masked `account`, plus
+  `password_exposed`, `hash_exposed` and `exposed_fields`. The old redaction
+  showed four characters of a five-character password and returned hashes
+  whole. At most 50 records are returned, with `truncated` set when there are
+  more.
+- `check_email_breaches` reports `"status": "no_known_match"`, not `"clean"`.
+
+### Fixed
+
+- `check_email_breaches` could report a failed lookup as clean. It searched the
+  error text for "404", and the text includes the address, so a rate-limited
+  lookup of `bob404@example.com` came back clean.
+- The address is now escaped in the HIBP URL. Before, a crafted value could
+  reach a different HIBP endpoint.
+- Failed HIBP and LeakCheck lookups return `"available": false` and a reason.
+  The old errors repeated the full URL, address included.
+- Emails, usernames and search terms are no longer written to the server log.
+
 ### Changed
 
+- The poller container gets only the two feed keys it uses, not all of `.env`.
+- Both containers run with a read-only root filesystem, no capabilities and
+  `no-new-privileges`.
 - `MCP_AUTH_TOKEN` is now the documented name for the token.
   `MCP_THREATINTEL_AUTH_TOKEN` is still accepted and still wins when both are
   set, exactly as before.
@@ -53,7 +83,7 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 Already on `main` since 0.3.0 and first published in this version:
 
 - Migrated to FastMCP 4 and MCP SDK 2 (#37).
-- All 12 tools declare read-only annotations, and whether they call an
+- All tools declare read-only annotations, and whether they call an
   external service (#29).
 - `search_threats` and the other full-text tools run safe FTS5 queries, and
   time-window filtering is consistent across tools (#45).

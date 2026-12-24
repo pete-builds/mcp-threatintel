@@ -55,5 +55,16 @@ class BaseClient:
                     continue
                 raise
 
+    @staticmethod
+    def failure_reason(exc: httpx.HTTPError) -> str:
+        """Say why a request failed without repeating the request.
+
+        httpx puts the full URL in its messages, and for breach lookups the URL
+        contains the person being looked up.
+        """
+        if isinstance(exc, httpx.HTTPStatusError):
+            return f"HTTP {exc.response.status_code}"
+        return type(exc).__name__
+
     async def close(self):
         await self._client.aclose()

@@ -1,5 +1,17 @@
+# Both containers: no root filesystem writes, no capabilities, no privilege gain.
+x-hardening: &hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+
 services:
   mcp-threatintel:
+    <<: *hardening
     # Pull the published image by default. To build locally instead, comment
     # out `image:` and uncomment `build: .`. The poller below shares this image.
     image: ghcr.io/pete-builds/mcp-threatintel:0.3.0
@@ -7,7 +19,9 @@ services:
     container_name: mcp-threatintel
     restart: unless-stopped
     ports:
-      - "${FASTMCP_PORT:-3707}:3707"
+      # Loopback only by default. To serve other machines, set MCP_BIND_ADDR in
+      # .env to this host's LAN address. See "Network exposure" in the README.
+      - "${MCP_BIND_ADDR:-127.0.0.1}:${FASTMCP_PORT:-3707}:3707"
     # .env must define MCP_AUTH_TOKEN. The server refuses to serve HTTP without
     # a bearer token: with it missing or blank this container exits at startup
     # and, under the restart policy above, keeps restarting until it is set.
@@ -18,6 +32,8 @@ services:
     environment:
       - FASTMCP_HOST=0.0.0.0
       - FASTMCP_PORT=3707
+      # Only the poller calls abuse.ch, so blank its key here.
+      - ABUSECH_API_KEY=
       - TZ=${TZ:-America/New_York}
     volumes:
       - threatintel-data:/data
@@ -25,17 +41,20 @@ services:
       - threatintel-net
 
   threatintel-poller:
+    <<: *hardening
     # Shares the same published image as mcp-threatintel above (built once from
     # this repo). To build locally instead, comment out `image:` / uncomment `build: .`.
     image: ghcr.io/pete-builds/mcp-threatintel:0.3.0
     # build: .
     container_name: threatintel-poller
     restart: unless-stopped
-    # The poller needs no bearer token. It serves nothing and never reads
-    # MCP_AUTH_TOKEN: it shares .env only for the feed API keys and DB_PATH.
-    env_file:
-      - .env
+    # No env_file on purpose. The poller parses untrusted feeds, so it gets only
+    # the two feed keys it uses, never the bearer token or the breach API keys.
+    # A name with no value is passed through from .env.
     environment:
+      - ABUSECH_API_KEY
+      - OTX_API_KEY
+      - DB_PATH=${DB_PATH:-/data/threatintel.db}
       - TZ=${TZ:-America/New_York}
     volumes:
       - threatintel-data:/data
