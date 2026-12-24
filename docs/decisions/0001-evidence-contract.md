@@ -1,6 +1,6 @@
 # 0001: One evidence contract for every tool
 
-Status: proposed, 2026-12-24
+Status: accepted, 2026-12-24
 
 ## Problem
 
@@ -59,6 +59,22 @@ These statuses are for indicator lookups only. CVE, breach and search tools shar
 - **Independent** means a different operator. URLhaus, MalwareBazaar, ThreatFox and Feodo are all abuse.ch and count once. An OTX pulse that cites abuse.ch does not corroborate it.
 - **Contradiction** is reported in `reasons`. It never lowers a status silently.
 - **No combined confidence number.** `source_confidence` is the source's own value, unchanged. A combined score would imply a calibration nobody has done.
+
+- **Not a lookup.** Email addresses, CVEs and network ranges give `query_failed`: this tool cannot answer for them.
+- **Spellings.** An `ip:port` query also matches a listing of the bare IP, and `http://host` matches `http://host/`.
+
+### Source states
+
+`current`, `partial` (the last read missed records), `out_of_date` (no good sync for 24 hours), `failed` (the last attempt failed), `never_synced` and `not_configured`. Only `current` supports `no_known_match`. A feed that failed once is `failed` even if it worked an hour earlier: the strict reading errs towards "not sure".
+
+### Added while building it
+
+- `operator` on each observation, so the independence rule can be checked.
+- `related`: listed URLs on a host, or listings of a URL's host. They add a reason and never change the status.
+- `observations_total`, because at most 50 observations are returned.
+- An indicator that is a URL sits under `untrusted_text`, because its path is free text.
+- `reference` is built from a checked record id, never copied from the feed.
+- `get_evidence` answers `found`, `not_in_cache` or `query_failed`.
 
 ### Evidence identifier
 

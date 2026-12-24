@@ -3,6 +3,7 @@
 Free, no API key required. Full catalog is ~1100 entries.
 """
 
+import json
 import logging
 
 from .base import BaseClient
@@ -36,7 +37,7 @@ class CisaClient(BaseClient):
                 "due_date": v.get("dueDate"),
                 "known_ransomware": v.get("knownRansomwareCampaignUse"),
                 "notes": v.get("notes"),
-                "raw_json": str(v),
+                "raw_json": json.dumps(v),
             }
             for v in vulns
             if v.get("cveID")

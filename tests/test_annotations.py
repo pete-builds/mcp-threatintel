@@ -1,12 +1,12 @@
 """Every tool declares itself read-only, and says whether it opens a socket.
 
-Eleven tools, all lookups, and not one writes anything a caller can observe.
+Twelve tools, all lookups, and not one writes anything a caller can observe.
 That is worth declaring rather than leaving to be inferred: an unannotated
 read-only server and an unannotated server full of delete tools are
 indistinguishable in the manifest.
 
 THE OPEN-WORLD SPLIT IS REAL, and it is the part that had to be checked
-rather than assumed. Six tools query the local SQLite cache and never open a
+rather than assumed. Seven tools query the local SQLite cache and never open a
 socket; the other five call LeakCheck, Ahmia, or HIBP. Marking them all
 open-world would have been the easy uniform answer and would have been wrong
 about half the surface. The cache is refreshed by a separate sync process, so
@@ -27,7 +27,7 @@ from mcp_threatintel import server
 #: read alike and land on opposite sides.
 LOCAL = {
     "lookup_ioc", "search_threats", "get_recent_threats", "lookup_cve",
-    "get_feed_status", "search_pulses",
+    "get_feed_status", "search_pulses", "get_evidence",
 }
 #: Call out to LeakCheck, Ahmia, or HIBP.
 REMOTE = {
@@ -45,8 +45,7 @@ def tools():
 def test_the_expected_twelve_are_present(tools):
     """Guards the guard: an empty manifest would pass everything below.
 
-    Eleven since check_password_breach was removed. The name is kept so
-    assertion-guard can match this test to its earlier self.
+    check_password_breach left in 0.4.0 and get_evidence came in 0.5.0.
     """
     assert set(tools) == LOCAL | REMOTE
 

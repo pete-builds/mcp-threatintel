@@ -127,7 +127,7 @@ async def poll_otx(conn):
     api_key = os.getenv("OTX_API_KEY")
     if not api_key:
         logger.warning("otx: OTX_API_KEY not set, skipping")
-        update_feed_sync(conn, "otx", 0, status="error", error="OTX_API_KEY not set")
+        update_feed_sync(conn, "otx", 0, status="not_configured", error="OTX_API_KEY not set", complete=False)
         return
 
     # Resume from the last read that finished, not the last one tried. Each page

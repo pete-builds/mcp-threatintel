@@ -10,7 +10,8 @@ Built with [FastMCP](https://github.com/jlowin/fastmcp) and SQLite. Feeds are sy
 
 | Tool | What it does |
 |------|-------------|
-| `lookup_ioc` | Check an IP, domain, hash, or URL against all threat feeds |
+| `lookup_ioc` | Assess an IP, domain, hash, or URL against all threat feeds, with the evidence |
+| `get_evidence` | Get the full record behind an `evidence_id` |
 | `search_threats` | Full-text search across IOCs, OTX pulses, and CVEs |
 | `get_recent_threats` | What's been added in the last N hours |
 | `lookup_cve` | Check if a CVE is in the CISA Known Exploited Vulnerabilities catalog |
@@ -21,6 +22,24 @@ Built with [FastMCP](https://github.com/jlowin/fastmcp) and SQLite. Feeds are sy
 | `search_darkweb` | Search Ahmia.fi's index of Tor hidden services |
 | `check_email_breaches` | Check if an email is in any known breach via HIBP |
 | `get_latest_breach` | Get the most recently added breach from HIBP |
+
+---
+
+### What a lookup answers
+
+`lookup_ioc` returns a `status`, decided by code and never by a model:
+
+| Status | Meaning |
+|---|---|
+| `confirmed_malicious` | Current listings from two or more independent operators |
+| `listed` | Listed by one operator. Treat it as suspicious |
+| `stale` | Listed, but only a long time ago |
+| `no_known_match` | Every relevant feed is current, and none lists it |
+| `insufficient_evidence` | Nothing found, but at least one feed is missing or old |
+| `provider_unavailable` | No relevant feed could be read |
+| `query_failed` | Not a valid indicator, or the cache could not be read |
+
+No status means "safe". A listing is stale after 30 days for an IP or URL and 90 days for a domain. A hash never goes stale. These limits are judgments, not measurements. The full contract is in [decision 0001](docs/decisions/0001-evidence-contract.md).
 
 ---
 
@@ -123,7 +142,7 @@ Or add it to your MCP client configuration:
 }
 ```
 
-Restart Claude Code. The 11 tools will show up as `mcp__threatintel__*`. A client that sends no header, or the wrong token, gets `401 Unauthorized` and no tools.
+Restart Claude Code. The 12 tools will show up as `mcp__threatintel__*`. A client that sends no header, or the wrong token, gets `401 Unauthorized` and no tools.
 
 ---
 

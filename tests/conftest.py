@@ -5,6 +5,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+import httpx
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 # The server module creates the schema at import time from DB_PATH. Point it at
@@ -22,3 +25,26 @@ os.environ.setdefault("DB_PATH", _TMP_DB)
 for _name in ("MCP_THREATINTEL_AUTH_TOKEN", "MCP_AUTH_REQUIRED", "MCP_TRANSPORT"):
     os.environ.pop(_name, None)
 os.environ["MCP_AUTH_TOKEN"] = "test-token-not-a-secret"
+
+
+@pytest.fixture()
+def upstream(monkeypatch):
+    """Route every client through ``state["handler"]`` and record the requests."""
+    from mcp_threatintel.clients.base import BaseClient
+
+    state = {"requests": []}
+
+    def dispatch(request):
+        state["requests"].append(request)
+        return state["handler"](request)
+
+    original = BaseClient.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._rate_limit_delay = 0
+        self._client = httpx.AsyncClient(transport=httpx.MockTransport(dispatch))
+
+    monkeypatch.setattr(BaseClient, "__init__", init)
+    monkeypatch.setenv("OTX_API_KEY", "k")
+    return state
