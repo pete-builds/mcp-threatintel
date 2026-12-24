@@ -88,6 +88,16 @@ def test_lookup_does_not_match_a_neighbour(conn, upstream, query):
     assert db.lookup_indicator(conn, query) == []
 
 
+def test_every_threatfox_type_has_a_standard_name(conn, upstream):
+    """The types seen in a live day of ThreatFox."""
+    types = ["ip:port", "url", "domain", "sha256_hash", "md5_hash", "sha1_hash"]
+    rows = [{"ioc": f"x{n}", "ioc_type": t, "first_seen": None} for n, t in enumerate(types)]
+    upstream["handler"] = _reply({"query_status": "ok", "data": rows})
+    asyncio.run(poller.poll_threatfox(conn))
+    stored = {r[0] for r in conn.execute("SELECT type FROM iocs")}
+    assert stored == {"ip", "url", "domain", "hash_sha256", "hash_md5", "hash_sha1"}
+
+
 @pytest.mark.parametrize("host", ["evil.example", "EVIL[.]example"])
 def test_a_host_lookup_finds_listed_urls_on_it(conn, host):
     urls = [
@@ -140,7 +150,7 @@ def test_an_older_cache_is_normalised_once(tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM iocs").fetchone()[0] == 3
     assert found["a"]["first_seen"].startswith("2026-01-01")
     assert found["a"]["last_seen"].startswith("2026-01-05")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
     conn.close()
 
 
@@ -357,6 +367,40 @@ def test_otx_pulse_revisions_reach_the_cache(conn, upstream):
     # A withdrawn indicator is no longer listed.
     assert db.lookup_indicator_in_pulses(conn, "p1.example") == []
     assert len(db.lookup_indicator_in_pulses(conn, "kept.example")) == 1
+
+
+def test_otx_attack_ids_in_the_shape_the_feed_sends(conn, upstream):
+    """The subscribed feed sends plain strings. Field types copied from a live reply."""
+    pulse = {
+        **_pulse(1), "description": "", "author_name": "x", "revision": 1, "public": 1,
+        "tlp": "white", "adversary": None, "tags": ["a"], "references": ["b"],
+        "targeted_countries": [], "malware_families": ["c"], "industries": [],
+        "extract_source": [], "more_indicators": False, "attack_ids": ["T1543", "T1133"],
+    }
+    upstream["handler"] = _reply({"results": [pulse], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    assert _sync(conn, "otx")["status"] == "ok"
+    assert conn.execute("SELECT attack_ids FROM pulses").fetchone()[0] == '["T1543", "T1133"]'
+
+
+def test_an_upgrade_reads_skipped_otx_pulses_again(conn, upstream):
+    upstream["handler"] = _reply({"results": [], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    conn.execute("PRAGMA user_version = 1")
+    db.migrate_cached_rows(conn)
+    assert db.get_last_success(conn, "otx") == ""
+    # Only once.
+    asyncio.run(poller.poll_otx(conn))
+    db.migrate_cached_rows(conn)
+    assert db.get_last_success(conn, "otx")
+
+
+def test_mostly_unreadable_otx_pages_are_an_error(conn, upstream):
+    bad = [{"renamed": n} for n in range(8)]
+    upstream["handler"] = _reply({"results": [*bad, *map(_pulse, range(4))], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    row = _sync(conn, "otx")
+    assert (row["status"], row["last_success"]) == ("error", None)
 
 
 def test_a_changed_otx_format_is_an_error_and_moves_no_cursor(conn, upstream):

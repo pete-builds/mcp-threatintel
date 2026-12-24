@@ -4,6 +4,18 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
+## 0.4.2 (2026-12-24)
+
+### Fixed
+
+- Most OTX pulses were never cached. The feed sends ATT&CK IDs as text, and the
+  code expected objects, so any pulse with an ATT&CK ID failed. In a sample of
+  150 live pulses that was 111. Before 0.4.0 one such pulse stopped the whole
+  OTX poll. The first poll after this upgrade reads all of them again.
+- ThreatFox SHA-1 hashes are typed `hash_sha1`, like the other hashes.
+- A page of which most pulses cannot be read is now an error, not a few skipped
+  records.
+
 ## 0.4.1 (2026-12-24)
 
 ### Fixed

@@ -181,6 +181,7 @@ def _threatfox_type(ioc_type: str) -> str:
         "domain": "domain",
         "url": "url",
         "md5_hash": "hash_md5",
+        "sha1_hash": "hash_sha1",
         "sha256_hash": "hash_sha256",
     }
     return mapping.get(ioc_type, ioc_type)

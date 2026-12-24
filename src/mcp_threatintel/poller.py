@@ -144,9 +144,9 @@ async def poll_otx(conn):
         while more and page <= last_page:
             pulses, more = await client.get_subscribed_page(page, modified_since)
             stored = sum(_store_pulse(conn, client, p) for p in pulses)
-            if not stored and len(pulses) >= 10:
-                # Not a few bad records: the format itself has changed.
-                raise ValueError("no pulse on this page could be read")
+            if len(pulses) >= 10 and stored * 2 < len(pulses):
+                # Not a few bad records: this code does not know the format.
+                raise ValueError(f"only {stored} of {len(pulses)} pulses could be read")
             added += stored
             skipped += len(pulses) - stored
             conn.commit()

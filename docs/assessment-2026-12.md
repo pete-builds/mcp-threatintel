@@ -39,8 +39,9 @@ Severity is a judgment about this project, not a CVSS score. "Reproduced" means 
 | 23 | Medium | A LeakCheck refusal sent as HTTP 200 read as nothing found | Reproduced | Fixed, #64 |
 | 24 | Medium | Feeds are read in fixed windows: 1,000 URLs, 100 samples, 1 day. Overflow or an outage left a gap marked `ok` | `poller.py` | ThreatFox fixed, #64. URLhaus and MalwareBazaar open |
 | 25 | Low | The poller container always showed as unhealthy | It inherited the server's healthcheck | Fixed, #64 |
+| 26 | High | Most OTX pulses were never cached: ATT&CK IDs arrive as text, not objects | 111 of 150 live pulses failed | Fixed in 0.4.2 |
 
-Findings 22 to 25 came from an independent review of this document.
+Finding 26 appeared only against live data, after the release. Mocked tests had copied the code's own wrong assumption. Findings 22 to 25 came from an independent review of this document.
 
 ### Corrections to earlier assumptions
 
