@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-threatintel"
-version = "0.4.2"
+version = "0.5.0"
 description = "MCP server for threat intelligence: IOC lookups, full-text threat search, CISA KEV CVE checks, AlienVault OTX pulses, and HIBP/LeakCheck breach lookups over a local SQLite cache."
 readme = "README.md"
 license = { file = "LICENSE" }
