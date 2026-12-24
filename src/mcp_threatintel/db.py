@@ -9,6 +9,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator
+
 
 def _configure(conn: sqlite3.Connection) -> None:
     """Apply the standard per-connection configuration (WAL, busy_timeout, rows)."""
@@ -28,7 +30,9 @@ def init_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     _configure(conn)
     conn.executescript(SCHEMA)
+    migrate_feed_sync(conn)
     migrate_ioc_timestamps(conn)
+    migrate_indicators(conn)
     return conn
 
 
@@ -140,7 +144,10 @@ CREATE TABLE IF NOT EXISTS feed_sync (
     records_added INTEGER DEFAULT 0,
     records_total INTEGER DEFAULT 0,
     status TEXT DEFAULT 'ok',
-    error_message TEXT
+    error_message TEXT,
+    last_success TEXT,
+    resume_page INTEGER,
+    window_start TEXT
 );
 """
 
@@ -158,6 +165,7 @@ def upsert_ioc(conn: sqlite3.Connection, **kwargs) -> bool:
     once, and a NULL ``last_seen`` would hide the row from every window.
     """
     kwargs = dict(kwargs)
+    kwargs["indicator"] = normalize_indicator(kwargs["indicator"])
     kwargs["first_seen"] = normalize_ts(kwargs.get("first_seen"))
     kwargs["last_seen"] = normalize_ts(kwargs.get("last_seen")) or kwargs["first_seen"]
     conn.execute(
@@ -186,19 +194,34 @@ def upsert_pulse(conn: sqlite3.Connection, pulse: dict) -> None:
            :modified, :tags, :tlp, :references_list, :adversary,
            :targeted_countries, :malware_families, :attack_ids, :raw_json)
            ON CONFLICT(pulse_id) DO UPDATE SET
+             name = :name,
+             description = :description,
+             author = :author,
+             created = :created,
              modified = :modified,
              tags = :tags,
+             tlp = :tlp,
+             references_list = :references_list,
+             adversary = :adversary,
+             targeted_countries = :targeted_countries,
+             malware_families = :malware_families,
+             attack_ids = :attack_ids,
              raw_json = :raw_json
         """,
         pulse,
     )
 
 
+def clear_pulse_indicators(conn: sqlite3.Connection, pulse_id: str) -> None:
+    """Forget a pulse's indicators, before storing its current set."""
+    conn.execute("DELETE FROM pulse_indicators WHERE pulse_id = ?", (pulse_id,))
+
+
 def upsert_pulse_indicator(conn: sqlite3.Connection, pulse_id: str, indicator: str, ioc_type: str) -> None:
     """Insert a pulse indicator (ignore duplicates)."""
     conn.execute(
         "INSERT OR IGNORE INTO pulse_indicators (pulse_id, indicator, type) VALUES (?, ?, ?)",
-        (pulse_id, indicator, ioc_type),
+        (pulse_id, normalize_indicator(indicator), ioc_type),
     )
 
 
@@ -210,24 +233,120 @@ def upsert_vulnerability(conn: sqlite3.Connection, vuln: dict) -> None:
            VALUES (:cve_id, :vendor, :product, :vulnerability_name,
            :description, :date_added, :due_date, :known_ransomware, :notes, :raw_json)
            ON CONFLICT(cve_id) DO UPDATE SET
+             vendor = :vendor,
+             product = :product,
+             vulnerability_name = :vulnerability_name,
              description = :description,
+             date_added = :date_added,
+             due_date = :due_date,
+             known_ransomware = :known_ransomware,
+             notes = :notes,
              raw_json = :raw_json
         """,
         vuln,
     )
 
 
-def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None) -> None:
-    """Update the sync status for a feed source."""
-    total = conn.execute("SELECT COUNT(*) FROM iocs WHERE source = ?", (source,)).fetchone()[0]
+def prune_vulnerabilities(conn: sqlite3.Connection, current: set[str]) -> int:
+    """Drop CVEs that CISA has withdrawn from the KEV catalog.
+
+    ``current`` is the full catalog. If it is less than half of what is cached
+    it is more likely a bad download than a mass withdrawal: raise, drop nothing.
+    """
+    cached = {r["cve_id"] for r in conn.execute("SELECT cve_id FROM vulnerabilities")}
+    if len(current) * 2 < len(cached):
+        raise ValueError(f"KEV catalog shrank from {len(cached)} to {len(current)} entries")
+    withdrawn = cached - current
+    conn.executemany(
+        "DELETE FROM vulnerabilities WHERE cve_id = ?", [(cve,) for cve in withdrawn]
+    )
+    return len(withdrawn)
+
+
+def migrate_feed_sync(conn: sqlite3.Connection) -> None:
+    """Add the columns that a cache written before 0.4.0 lacks."""
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(feed_sync)")}
+    if "last_success" in columns:
+        return
+    # last_success goes last: its presence means the migration finished.
+    for column in ("resume_page INTEGER", "window_start TEXT", "last_success TEXT"):
+        try:
+            conn.execute(f"ALTER TABLE feed_sync ADD COLUMN {column}")
+        except sqlite3.OperationalError as exc:
+            # The server and the poller start together and share this file.
+            if "duplicate column" not in str(exc):
+                raise
     conn.execute(
-        """INSERT INTO feed_sync (source, last_sync, records_added, records_total, status, error_message)
-           VALUES (?, ?, ?, ?, ?, ?)
+        # Not OTX: older builds read one page and moved on after failures, so its
+        # last sync proves nothing. Left NULL, the next poll reads everything.
+        "UPDATE feed_sync SET last_success = last_sync"
+        " WHERE status = 'ok' AND last_success IS NULL AND source != 'otx'"
+    )
+    conn.commit()
+
+
+def get_resume_point(conn: sqlite3.Connection, source: str) -> tuple[int, str]:
+    """The page an unfinished read reached, and when that read began.
+
+    ``(1, now)`` when there is nothing to resume.
+    """
+    row = conn.execute(
+        "SELECT resume_page, window_start FROM feed_sync WHERE source = ?", (source,)
+    ).fetchone()
+    if row and row["resume_page"] and row["window_start"]:
+        return row["resume_page"], row["window_start"]
+    return 1, _now()
+
+
+def set_resume_point(conn: sqlite3.Connection, source: str, page: int | None, window_start: str | None) -> None:
+    """Remember where to continue, or clear it with ``None``."""
+    conn.execute(
+        "UPDATE feed_sync SET resume_page = ?, window_start = ? WHERE source = ?",
+        (page, window_start, source),
+    )
+    conn.commit()
+
+
+def get_last_success(conn: sqlite3.Connection, source: str) -> str:
+    """When this feed last synced without an error, or "" if it never has."""
+    row = conn.execute(
+        "SELECT last_success FROM feed_sync WHERE source = ?", (source,)
+    ).fetchone()
+    return (row["last_success"] if row else None) or ""
+
+
+def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None) -> None:
+    """Record one sync attempt for a feed.
+
+    ``last_sync`` is the last attempt. ``last_success`` moves only when the feed
+    was read, so a failure cannot hide the gap it leaves. Pass ``started`` when
+    the value is used as a cursor: records published during the poll are then
+    picked up by the next one. ``complete`` says whether the whole feed was read,
+    and defaults to any status but "error".
+    """
+    if source == "otx":
+        total = conn.execute("SELECT COUNT(*) FROM pulses").fetchone()[0]
+    elif source == "cisa_kev":
+        total = conn.execute("SELECT COUNT(*) FROM vulnerabilities").fetchone()[0]
+    else:
+        total = conn.execute("SELECT COUNT(*) FROM iocs WHERE source = ?", (source,)).fetchone()[0]
+    now = _now()
+    if complete is None:
+        complete = status != "error"
+    success = (started or now) if complete else None
+    conn.execute(
+        """INSERT INTO feed_sync (source, last_sync, records_added, records_total,
+             status, error_message, last_success)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(source) DO UPDATE SET
-             last_sync = ?, records_added = ?, records_total = ?, status = ?, error_message = ?
+             last_sync = excluded.last_sync,
+             records_added = excluded.records_added,
+             records_total = excluded.records_total,
+             status = excluded.status,
+             error_message = excluded.error_message,
+             last_success = COALESCE(excluded.last_success, last_success)
         """,
-        (source, _now(), records_added, total, status, error,
-         _now(), records_added, total, status, error),
+        (source, now, records_added, total, status, error, success),
     )
     conn.commit()
 
@@ -244,10 +363,21 @@ def rebuild_fts(conn: sqlite3.Connection) -> None:
 
 
 def lookup_indicator(conn: sqlite3.Connection, indicator: str) -> list[dict]:
-    """Look up an indicator across all sources."""
+    """Look up an indicator across all sources.
+
+    A bare IP also matches its ``ip:port`` entries.
+    """
+    normalized = normalize_indicator(indicator)
     rows = conn.execute(
-        "SELECT * FROM iocs WHERE indicator = ?", (indicator,)
+        "SELECT * FROM iocs WHERE indicator = ?", (normalized,)
     ).fetchall()
+    prefix = ip_port_prefix(normalized)
+    if prefix:
+        # A range, not LIKE, so it uses the index. ";" is the character after ":".
+        rows += conn.execute(
+            "SELECT * FROM iocs WHERE indicator >= ? AND indicator < ?",
+            (prefix, prefix[:-1] + ";"),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -257,9 +387,10 @@ def lookup_indicator_in_pulses(conn: sqlite3.Connection, indicator: str) -> list
         """SELECT p.pulse_id, p.name, p.author, p.created, p.tags, p.tlp, p.adversary
            FROM pulse_indicators pi
            JOIN pulses p ON pi.pulse_id = p.pulse_id
-           WHERE pi.indicator = ?
+           WHERE pi.indicator IN (?, ?)
+           GROUP BY p.pulse_id
         """,
-        (indicator,),
+        (normalize_indicator(indicator), indicator),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -479,6 +610,42 @@ def migrate_ioc_timestamps(conn: sqlite3.Connection, batch: int = 2000) -> int:
             conn.commit()
     conn.commit()
     return changed
+
+
+def migrate_indicators(conn: sqlite3.Connection) -> int:
+    """Normalise indicators cached before 0.4.0. Runs once per cache.
+
+    ``PRAGMA user_version`` marks it done, because this reads every row. Two
+    rows that become the same indicator are merged, keeping the widest dates.
+    Pulse indicators are not touched: the next OTX poll replaces them.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+        return 0
+    changed = [
+        (row["id"], normalized)
+        for row in conn.execute("SELECT id, indicator FROM iocs")
+        if (normalized := normalize_indicator(row["indicator"])) != row["indicator"]
+    ]
+    for row_id, normalized in changed:
+        updated = conn.execute(
+            "UPDATE OR IGNORE iocs SET indicator = ? WHERE id = ?", (normalized, row_id)
+        )
+        if updated.rowcount:
+            continue
+        conn.execute(
+            """UPDATE iocs SET
+                 first_seen = MIN(COALESCE(iocs.first_seen, old.first_seen),
+                                  COALESCE(old.first_seen, iocs.first_seen)),
+                 last_seen = MAX(COALESCE(iocs.last_seen, old.last_seen),
+                                 COALESCE(old.last_seen, iocs.last_seen))
+               FROM (SELECT * FROM iocs WHERE id = ?) AS old
+               WHERE iocs.indicator = ? AND iocs.source = old.source""",
+            (row_id, normalized),
+        )
+        conn.execute("DELETE FROM iocs WHERE id = ?", (row_id,))
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    return len(changed)
 
 
 def _now() -> str:

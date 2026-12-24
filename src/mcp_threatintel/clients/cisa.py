@@ -21,7 +21,9 @@ class CisaClient(BaseClient):
     async def get_kev_catalog(self) -> list[dict]:
         """Fetch the full KEV catalog."""
         data = await self.get("/sites/default/files/feeds/known_exploited_vulnerabilities.json")
-        vulns = data.get("vulnerabilities", [])
+        vulns = data.get("vulnerabilities")
+        if not vulns:
+            raise ValueError("CISA KEV response has no vulnerabilities")
         logger.info("cisa: fetched %d KEV vulnerabilities", len(vulns))
         return [
             {

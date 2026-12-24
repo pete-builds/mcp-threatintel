@@ -48,6 +48,23 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
 ### Fixed
 
+- `lookup_ioc` missed ThreatFox C2 servers when given a bare IP, because they
+  are cached as `ip:port`. It also missed on letter case, surrounding spaces and
+  defanged input such as `evil[.]example`. All of these now match.
+  Indicators already in the cache are normalised once, on the first start.
+- A feed that refused the query with HTTP 200, for example over a rejected
+  abuse.ch key, was recorded as a good sync with no records. It is now an error.
+- After one failed OTX poll, pulses published since the last good poll were
+  skipped for good. The poller now resumes where the last good read stopped.
+  It also reads every page, not only the first 50 pulses, and one malformed
+  pulse no longer stops the feed.
+- The first OTX poll after the upgrade reads the whole subscription again, to
+  fill gaps that older versions left. Revised pulses are updated in full.
+- KEV entries are updated in full. Before, a CVE later linked to ransomware kept
+  its first `known_ransomware` value. CVEs withdrawn from the catalog are now
+  removed.
+- `get_feed_status` adds `last_success`, and `records_total` is no longer always
+  0 for `otx` and `cisa_kev`.
 - `check_email_breaches` could report a failed lookup as clean. It searched the
   error text for "404", and the text includes the address, so a rate-limited
   lookup of `bob404@example.com` came back clean.

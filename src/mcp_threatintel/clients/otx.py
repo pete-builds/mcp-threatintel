@@ -4,11 +4,16 @@ Free API key required (https://otx.alienvault.com/).
 Provides community threat pulses with IOCs and MITRE ATT&CK mappings.
 """
 
+import asyncio
 import logging
+
+import httpx
 
 from .base import BaseClient
 
 logger = logging.getLogger("threatintel.otx")
+
+PAGE_ATTEMPTS = 3
 
 
 class OtxClient(BaseClient):
@@ -21,21 +26,32 @@ class OtxClient(BaseClient):
             rate_limit=0.5,
         )
 
-    async def get_subscribed_pulses(self, modified_since: str = "", limit: int = 50) -> list[dict]:
-        """Get pulses from subscribed feeds.
+    async def get_subscribed_page(
+        self, page: int, modified_since: str = "", limit: int = 50
+    ) -> tuple[list[dict], bool]:
+        """Get one page of subscribed pulses, and whether another follows.
 
-        Args:
-            modified_since: ISO timestamp to get only pulses modified after this time.
-            limit: Max pulses per page.
+        Pages are asked for by number. The "next" URL is upstream text, and
+        following it would send the API key wherever it points.
         """
-        params = {"limit": limit}
+        params = {"limit": limit, "page": page}
         if modified_since:
             params["modified_since"] = modified_since
-
-        data = await self.get("/api/v1/pulses/subscribed", params=params)
-        pulses = data.get("results", [])
-        logger.info("otx: fetched %d subscribed pulses", len(pulses))
-        return pulses
+        for attempt in range(1, PAGE_ATTEMPTS + 1):
+            try:
+                data = await self.get("/api/v1/pulses/subscribed", params=params)
+                return data["results"], bool(data.get("next"))
+            except httpx.HTTPError as exc:
+                refused = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code < 500
+                    and exc.response.status_code != 429
+                )
+                if refused or attempt == PAGE_ATTEMPTS:
+                    raise
+                logger.warning("otx: page %d failed, retrying", page)
+                await asyncio.sleep(self._rate_limit_delay * 2**attempt)
+        raise AssertionError("unreachable")
 
     async def get_pulse_detail(self, pulse_id: str) -> dict:
         """Get full details for a specific pulse."""
@@ -67,7 +83,7 @@ class OtxClient(BaseClient):
             "adversary": p.get("adversary", ""),
             "targeted_countries": json.dumps(p.get("targeted_countries", [])),
             "malware_families": json.dumps(p.get("malware_families", [])),
-            "attack_ids": json.dumps([a.get("id", "") for a in p.get("attack_ids", [])]),
+            "attack_ids": json.dumps([a.get("id", "") for a in p.get("attack_ids") or []]),
             "raw_json": json.dumps(p),
         }
 
