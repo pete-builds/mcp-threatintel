@@ -112,7 +112,7 @@ def _trusted(value, key=""):
 
 def test_the_calls_cover_the_live_tool_list():
     names = {t.name for t in asyncio.run(server.mcp.list_tools())}
-    assert names - {"search_darkweb"} == set(CALLS)
+    assert names == set(CALLS)
 
 
 @pytest.mark.parametrize("name", CALLS)
