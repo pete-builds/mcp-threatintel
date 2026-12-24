@@ -5,7 +5,8 @@ Drives the real poll functions with only the HTTP transport replaced.
 
 import asyncio
 import sqlite3
-from json import dumps
+from datetime import datetime, timedelta, timezone
+from json import dumps, loads
 
 import httpx
 import pytest
@@ -86,6 +87,34 @@ def test_lookup_does_not_match_a_neighbour(conn, upstream, query):
     assert db.lookup_indicator(conn, query) == []
 
 
+@pytest.mark.parametrize("host", ["evil.example", "EVIL[.]example"])
+def test_a_host_lookup_finds_listed_urls_on_it(conn, host):
+    urls = [
+        "https://evil.example/Path", "http://evil.example:8080/x",
+        "http://evil.example", "https://evil.example?x=1", "http://evil.example#x",
+        "http://notevil.example/x", "http://evil.example.org/x", "http://a.example/evil.example/",
+    ]
+    for url in urls:
+        db.upsert_ioc(
+            conn, indicator=url, type="url", source="urlhaus", first_seen=None, last_seen=None,
+            tags=None, confidence=None, malware_family=None, threat_type=None, raw_json="{}",
+        )
+    found, truncated = db.lookup_urls_on_host(conn, host)
+    assert {r["indicator"] for r in found} == set(urls[:5]) and not truncated
+    assert len(db.lookup_urls_on_host(conn, host, limit=1)[0]) == 1
+    assert db.lookup_urls_on_host(conn, host, limit=1)[1] is True
+    # A URL listing is not a listing of the host.
+    assert db.lookup_indicator(conn, host) == []
+
+
+def test_a_host_lookup_finds_urls_that_only_otx_lists(conn, upstream):
+    pulse = {**_pulse(1), "indicators": [{"indicator": "http://evil.example/x", "type": "URL"}]}
+    upstream["handler"] = _reply({"results": [pulse], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    (row,), _ = db.lookup_urls_on_host(conn, "evil.example")
+    assert (row["source"], row["pulse_name"]) == ("otx", "p1")
+
+
 def test_an_older_cache_is_normalised_once(tmp_path):
     path = str(tmp_path / "old.db")
     conn = db.init_db(path)
@@ -150,6 +179,16 @@ def test_a_refusal_is_an_error_and_not_a_sync(conn, upstream, poll, source, body
     row = _sync(conn, source)
     assert row["status"] == "error" and row["error_message"]
     assert row["last_success"] is None
+
+
+@pytest.mark.parametrize("gap,days", [(None, 7), (0, 1), (3, 4), (30, 7)])
+def test_threatfox_covers_the_days_an_outage_missed(conn, upstream, gap, days):
+    upstream["handler"] = _reply({"query_status": "no_result"})
+    if gap is not None:
+        started = (datetime.now(timezone.utc) - timedelta(days=gap)).isoformat()
+        db.update_feed_sync(conn, "threatfox", 0, started=started)
+    asyncio.run(poller.poll_threatfox(conn))
+    assert loads(upstream["requests"][0].content)["days"] == days
 
 
 def test_no_results_is_a_good_sync(conn, upstream):
@@ -281,6 +320,13 @@ def test_otx_pulse_revisions_reach_the_cache(conn, upstream):
     # A withdrawn indicator is no longer listed.
     assert db.lookup_indicator_in_pulses(conn, "p1.example") == []
     assert len(db.lookup_indicator_in_pulses(conn, "kept.example")) == 1
+
+
+def test_a_changed_otx_format_is_an_error_and_moves_no_cursor(conn, upstream):
+    upstream["handler"] = _reply({"results": [{"renamed": n} for n in range(50)], "next": None})
+    asyncio.run(poller.poll_otx(conn))
+    row = _sync(conn, "otx")
+    assert (row["status"], row["last_success"]) == ("error", None)
 
 
 def test_one_malformed_pulse_does_not_block_the_feed(conn, upstream):

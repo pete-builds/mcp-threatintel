@@ -33,6 +33,7 @@ from mcp_threatintel.db import (
     init_db,
     lookup_indicator,
     lookup_indicator_in_pulses,
+    lookup_urls_on_host,
     search_iocs_fts,
     search_pulses_fts,
     search_vulns_fts,
@@ -212,17 +213,22 @@ async def lookup_ioc(indicator: str) -> str:
             (hxxp, [.]) do not matter. An IP also matches ip:port entries.
 
     Returns:
-        JSON with all matches. An empty list means no cached feed lists the
+        JSON with all matches. For a domain or IP, "urls_on_host" holds listed
+        URLs on it: a warning about those URLs, not proof the whole host is bad,
+        because many hosts are shared. An empty list means no cached feed lists the
         indicator. It does not mean the indicator is safe.
     """
     with connect(DB_PATH) as conn:
         matches = lookup_indicator(conn, indicator)
         pulse_matches = lookup_indicator_in_pulses(conn, indicator)
+        urls, more_urls = lookup_urls_on_host(conn, indicator)
 
     return _format({
         "indicator": indicator,
         "match_count": len(matches),
         "matches": [_clean_row(m) for m in matches],
+        "urls_on_host": [_clean_row(u) for u in urls],
+        "urls_on_host_truncated": more_urls,
         "otx_pulse_count": len(pulse_matches),
         "otx_pulses": [_clean_row(p) for p in pulse_matches],
     })

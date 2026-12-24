@@ -83,6 +83,18 @@ async def test_a_failed_email_lookup_is_never_a_clean_result(email, code):
     assert "breach_count" not in out and "status" not in out
 
 
+async def test_a_leakcheck_refusal_is_never_a_clean_result():
+    client = _wire(LeakCheckClient("k"), _status(200, json={"success": False, "error": "x"}))
+    out = await client.lookup(EMAIL)
+    assert out["available"] is False and "found" not in out
+
+
+@pytest.mark.parametrize("value", ["..", ".", "not-an-address"])
+async def test_a_value_that_is_not_an_address_is_never_sent(value):
+    client = _wire(HibpClient("k"), lambda request: pytest.fail("sent"))
+    assert (await client.check_email(value))["available"] is False
+
+
 async def test_a_real_404_is_no_known_match():
     out = await _wire(HibpClient("k"), _status(404)).check_email(EMAIL)
     assert (out["breach_count"], out["status"]) == (0, "no_known_match")
@@ -95,9 +107,9 @@ async def test_a_crafted_address_cannot_change_the_hibp_endpoint():
         seen.append(request.url.raw_path.decode())
         return httpx.Response(200, json=[])
 
-    await _wire(HibpClient("k"), handler).check_email("../breaches?x=#")
+    await _wire(HibpClient("k"), handler).check_email("../breaches?x=#@")
     assert seen == [
-        "/api/v3/breachedaccount/..%2Fbreaches%3Fx%3D%23?truncateResponse=false"
+        "/api/v3/breachedaccount/..%2Fbreaches%3Fx%3D%23%40?truncateResponse=false"
     ]
 
 

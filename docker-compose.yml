@@ -60,6 +60,9 @@ services:
       - threatintel-data:/data
     networks:
       - threatintel-net
+    # The image's healthcheck probes the server's port, and the poller has none.
+    healthcheck:
+      disable: true
     entrypoint: ["mcp-threatintel-poller", "--loop", "--interval", "3600"]
 
 volumes:

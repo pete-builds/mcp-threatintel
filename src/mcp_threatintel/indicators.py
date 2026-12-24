@@ -29,6 +29,23 @@ def normalize_indicator(value: str) -> str:
         return text.rstrip(".")
 
 
+def url_ranges(host: str) -> list[tuple[str, str]]:
+    """Index ranges ``[low, high)`` that hold every URL on ``host``.
+
+    Empty if ``host`` is not a hostname or an IP.
+    """
+    prefix = ip_port_prefix(host)
+    if prefix:
+        host = prefix[:-1]
+    elif not re.fullmatch(r"[^\s/:@?#]+\.[^\s/:@?#]+", host):
+        return []
+    ranges = []
+    for base in (f"http://{host}", f"https://{host}"):
+        ranges.append((base, base + "\0"))  # Exactly the bare URL.
+        ranges += [(base + end, base + chr(ord(end) + 1)) for end in "/:?#"]
+    return ranges
+
+
 def ip_port_prefix(indicator: str) -> str | None:
     """The prefix of ``ip:port`` entries for a bare IP, or None if not an IP.
 

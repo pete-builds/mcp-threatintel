@@ -52,6 +52,12 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
   are cached as `ip:port`. It also missed on letter case, surrounding spaces and
   defanged input such as `evil[.]example`. All of these now match.
   Indicators already in the cache are normalised once, on the first start.
+- `lookup_ioc` on a domain or IP now also returns listed URLs on that host, in
+  `urls_on_host`. Before, a host serving URLhaus malware came back empty.
+- After an outage, ThreatFox is asked for up to 7 missed days, not only 1.
+- A LeakCheck refusal sent as HTTP 200 was reported as nothing found.
+- The poller container no longer shows as unhealthy. It inherited a healthcheck
+  for a port it does not serve.
 - A feed that refused the query with HTTP 200, for example over a rejected
   abuse.ch key, was recorded as a good sync with no records. It is now an error.
 - After one failed OTX poll, pulses published since the last good poll were

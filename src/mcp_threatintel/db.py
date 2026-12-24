@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator
+from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator, url_ranges
 
 
 def _configure(conn: sqlite3.Connection) -> None:
@@ -379,6 +379,32 @@ def lookup_indicator(conn: sqlite3.Connection, indicator: str) -> list[dict]:
             (prefix, prefix[:-1] + ";"),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def lookup_urls_on_host(conn: sqlite3.Connection, host: str, limit: int = 20) -> tuple[list[dict], bool]:
+    """Find listed URLs on a host, newest first, and whether more exist.
+
+    Kept apart from the host's own listings: one bad URL on a shared host does
+    not make the host malicious.
+    """
+    rows = []
+    for low, high in url_ranges(normalize_indicator(host)):
+        rows += conn.execute(
+            "SELECT * FROM iocs WHERE indicator >= ? AND indicator < ?"
+            " ORDER BY last_seen DESC LIMIT ?",
+            (low, high, limit + 1),
+        ).fetchall()
+        # OTX indicators have no dates, so they carry their pulse's.
+        rows += conn.execute(
+            """SELECT pi.indicator, pi.type, 'otx' AS source, p.modified AS last_seen,
+                      p.pulse_id, p.name AS pulse_name
+               FROM pulse_indicators pi JOIN pulses p ON p.pulse_id = pi.pulse_id
+               WHERE pi.indicator >= ? AND pi.indicator < ?
+               ORDER BY p.modified DESC LIMIT ?""",
+            (low, high, limit + 1),
+        ).fetchall()
+    rows.sort(key=lambda r: r["last_seen"] or "", reverse=True)
+    return [dict(r) for r in rows[:limit]], len(rows) > limit
 
 
 def lookup_indicator_in_pulses(conn: sqlite3.Connection, indicator: str) -> list[dict]:
