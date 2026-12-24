@@ -235,21 +235,36 @@ def test_a_full_page_of_matches_still_says_what_the_window_hides(cache):
     assert (len(out["observations"]), out["truncated"], out["older_matches"]) == (25, True, True)
 
 
-def test_records_the_index_does_not_hold_yet_are_not_called_absent(cache):
-    with db.connect(cache) as conn:
-        db.upsert_pulse(conn, dict.fromkeys(
-            ("description", "author", "created", "tags", "tlp", "references_list", "adversary",
-             "targeted_countries", "malware_families", "attack_ids", "raw_json"), "",
-        ) | {"pulse_id": "new", "name": "brandnew", "modified": _ago(hours=1)})
-        db.update_feed_sync(conn, "otx", 1)
-        for name in ("search_pulses", "search_threats"):
-            out = _call(name, query="brandnew")
-            assert out["status"] == "insufficient_evidence" and "index" in out["reasons"][0]
-        # A feed that added nothing leaves the index complete.
-        assert _call("search_threats", query="brandnew", source="threatfox")["status"] == "no_known_match"
-        db.rebuild_fts(conn)
-    assert _call("search_pulses", query="brandnew")["status"] == "found"
+def test_records_the_index_does_not_hold_yet_are_not_called_absent(cache, monkeypatch):
+    def broken(conn):
+        raise OSError("disk full")
+
     assert _call("search_pulses", query="absent")["status"] == "no_known_match"
+    # Two cycles: the second adds nothing new and must not hide the first failure.
+    monkeypatch.setattr(poller, "rebuild_fts", broken)
+    for _ in range(2):
+        asyncio.run(poller.poll_all())
+        for name in ("search_pulses", "search_threats"):
+            out = _call(name, query="absent")
+            assert out["status"] == "insufficient_evidence" and "index" in out["reasons"][0]
+    monkeypatch.undo()
+    with db.connect(cache) as conn:
+        db.rebuild_fts(conn)
+        monkeypatch.setattr(server, "DB_PATH", cache)
+        assert _call("search_pulses", query="absent")["status"] == "no_known_match"
+
+
+def test_the_index_is_marked_before_the_first_record_is_written(cache, monkeypatch):
+    seen = []
+
+    async def poll(conn):
+        tool = getattr(server.search_threats, "fn", server.search_threats)
+        seen.append(json.loads(await tool(query="absent"))["status"])
+
+    monkeypatch.setattr(poller, "poll_urlhaus", poll)
+    asyncio.run(poller.poll_all())
+    assert seen == ["insufficient_evidence"]
+    assert _call("search_threats", query="absent")["status"] == "no_known_match"
 
 
 # --- CVE -------------------------------------------------------------------

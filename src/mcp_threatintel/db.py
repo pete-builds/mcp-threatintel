@@ -413,20 +413,24 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
     conn.commit()
 
 
-#: Kept beside the feeds in ``feed_sync``, because it has the same question: how old?
+#: The search index has a row beside the feeds in ``feed_sync``.
 SEARCH_INDEX = "search_index"
 
 
+def mark_index_behind(conn: sqlite3.Connection) -> None:
+    """Call before adding rows. Only a rebuild that works clears it."""
+    update_feed_sync(conn, SEARCH_INDEX, 0, status="partial", complete=False)
+
+
 def rebuild_fts(conn: sqlite3.Connection) -> None:
-    """Rebuild all FTS5 indexes after bulk inserts, and record when.
+    """Rebuild all FTS5 indexes after bulk inserts.
 
     Until this runs, a search cannot find what the feeds just added.
     """
-    started = _now()
     conn.execute("INSERT INTO iocs_fts(iocs_fts) VALUES('rebuild')")
     conn.execute("INSERT INTO pulses_fts(pulses_fts) VALUES('rebuild')")
     conn.execute("INSERT INTO vulns_fts(vulns_fts) VALUES('rebuild')")
-    update_feed_sync(conn, SEARCH_INDEX, 0, started=started)
+    update_feed_sync(conn, SEARCH_INDEX, 0)
 
 
 # --- Query helpers (used by MCP server) ---

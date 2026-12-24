@@ -36,13 +36,6 @@ def _feeds(conn: sqlite3.Connection) -> dict[str, dict]:
     return {f["source"]: f for f in db.get_feed_status(conn)}
 
 
-def _index_is_behind(feeds: dict[str, dict], sources) -> bool:
-    """Whether a feed added records that a text search cannot find yet."""
-    built = ev.parse_time((feeds.get(db.SEARCH_INDEX) or {}).get("last_success"))
-    added = [ev.parse_time(feeds[s]["last_sync"]) for s in sources if s in feeds and feeds[s]["records_added"]]
-    return any(not built or not when or when > built for when in added)
-
-
 def _answer(query, groups, feeds, sources, now, none_found, notes=(), text_search=False, **extra) -> dict:
     """Turn up to three lists of rows into one answer.
 
@@ -59,7 +52,7 @@ def _answer(query, groups, feeds, sources, now, none_found, notes=(), text_searc
     if kept:
         gaps = [c for c in covered if c["state"] not in ("current", "not_configured")]
         status, reasons = "found", reasons if gaps else []
-    if text_search and _index_is_behind(feeds, sources):
+    if text_search and (feeds.get(db.SEARCH_INDEX) or {}).get("status") != "ok":
         if status == "no_known_match":
             status, reasons = "insufficient_evidence", []
         reasons = [*reasons, "The search index is being rebuilt, so the newest records may be missing. Try again soon"]

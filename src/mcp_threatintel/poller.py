@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, get_last_success, get_resume_point, set_resume_point, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.db import init_db, migrate_cached_rows, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, clear_pulse_indicators, prune_vulnerabilities
 
 load_dotenv()
 
@@ -239,6 +239,7 @@ async def poll_all():
     logger.info("=== Starting poll cycle ===")
     start = time.monotonic()
     migrate_cached_rows(conn)
+    mark_index_behind(conn)
 
     # Poll all feeds (sequentially to be kind to rate limits)
     await poll_urlhaus(conn)
