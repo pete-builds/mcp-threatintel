@@ -4,7 +4,7 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-24)
 
 ### Breaking
 
