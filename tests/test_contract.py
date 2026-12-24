@@ -267,6 +267,19 @@ def test_the_index_is_marked_before_the_first_record_is_written(cache, monkeypat
     assert _call("search_threats", query="absent")["status"] == "no_known_match"
 
 
+@pytest.mark.parametrize("change", ["last_success = NULL", "last_success = '2020-01-01T00:00:00+00:00'"])
+def test_feed_status_shows_an_index_that_is_never_rebuilt(cache, change):
+    with db.connect(cache) as conn:
+        db.mark_index_behind(conn)
+        # A rebuild in progress is not a fault.
+        out = _call("get_feed_status")
+        assert (out["status"], out["search_index"]["complete"]) == ("current", False)
+        conn.execute(f"UPDATE feed_sync SET {change} WHERE source = 'search_index'")
+        conn.commit()
+    out = _call("get_feed_status")
+    assert out["status"] == "degraded" and "index" in out["reasons"][0]
+
+
 # --- CVE -------------------------------------------------------------------
 
 

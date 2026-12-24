@@ -29,7 +29,7 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
   | `get_recent_threats` | `iocs`, `summary` | `observations`, `indicator_counts` |
   | `lookup_cve` | `found` | `status` |
   | `search_pulses` | `pulses` | `observations` |
-  | `get_feed_status` | `feeds`, `database_stats` | `coverage`, `cache` |
+  | `get_feed_status` | `feeds`, `database_stats` | `coverage`, `cache`, `search_index` |
   | `check_breach`, `check_domain_breaches` | `results`, `found` | `observations`, `observations_total` |
   | `check_email_breaches` | `breaches`, `breach_count` | `observations`, `observations_total` |
   | all breach tools | `available: false`, `error` | `status: provider_unavailable`, `reasons` |

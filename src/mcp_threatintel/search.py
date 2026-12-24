@@ -171,8 +171,14 @@ def feed_status(conn: sqlite3.Connection, now: datetime, live: dict[str, bool]) 
             # An error can quote what the feed sent.
             "untrusted_text": {"error": ev.clean_text(feed["error_message"], 300)} if feed.get("error_message") else {},
         })
+    reasons = [f"{c['source']}: {c['state']}" for c in behind]
+    # Behind for a minute is normal: every poll rebuilds it. Behind for a day is a fault.
+    index = feeds.get(db.SEARCH_INDEX) or {}
+    built = ev.parse_time(index.get("last_success"))
+    if not built or now - built > ev.SYNC_MAX_AGE:
+        reasons.append("The search index has not been rebuilt for a day, so searches miss new records")
     return ev.envelope(
-        {}, "degraded" if behind else "current",
-        [f"{c['source']}: {c['state']}" for c in behind] or ["Every configured feed is current"],
+        {}, "degraded" if reasons else "current", reasons or ["Every configured feed is current"],
+        search_index={"complete": index.get("status") == "ok", "last_rebuilt": ev.iso(built)},
         cache=db.get_db_stats(conn), live_lookups_configured=live, coverage=details, limitations=[ev.CACHE_SCOPE],
     )
