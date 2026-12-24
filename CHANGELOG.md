@@ -4,6 +4,32 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
+## Unreleased
+
+### Changed
+
+- **Breaking:** `lookup_ioc` returns the evidence contract (`docs/decisions/0001-evidence-contract.md`).
+  It says whether an indicator is listed, stale, not known, or could not be
+  checked, with the reasons and the state of every feed.
+
+  | Before | Now |
+  |---|---|
+  | `indicator` | `query.value`, `query.normalized` |
+  | `match_count` | `status`, `observations_total` |
+  | `matches`, `otx_pulses` | `observations` |
+  | `urls_on_host`, `urls_on_host_truncated` | `related`, `related_truncated` |
+  | `tags`, `malware_family`, `threat_type` | the same names under `untrusted_text` |
+
+- An `ip:port` lookup also finds a listing of the bare IP, and `http://host`
+  finds `http://host/`.
+- Upstream records are stored as JSON. The poller converts older rows on its
+  first run.
+
+### Added
+
+- `get_evidence` returns the full record behind an `evidence_id`.
+- A labelled evaluation set in `tests/fixtures/evaluation.json`, run in CI.
+
 ## 0.4.2 (2026-12-24)
 
 ### Fixed

@@ -43,18 +43,18 @@ def _seed_ioc():
 async def test_lookup_ioc_finds_seeded_indicator():
     _seed_ioc()
     out = json.loads(await _call(server.lookup_ioc)("9.9.9.9"))
-    assert out["indicator"] == "9.9.9.9"
-    assert out["match_count"] == 1
-    assert out["matches"][0]["source"] == "threatfox"
+    assert out["query"]["normalized"] == "9.9.9.9"
+    assert out["observations_total"] == 1
+    assert out["observations"][0]["source"] == "threatfox"
     # raw_json is stripped from responses.
-    assert "raw_json" not in out["matches"][0]
+    assert "raw_json" not in out["observations"][0]
 
 
 @pytest.mark.asyncio
 async def test_lookup_ioc_clean_for_unknown():
     out = json.loads(await _call(server.lookup_ioc)("203.0.113.255"))
-    assert out["match_count"] == 0
-    assert out["matches"] == []
+    assert out["observations_total"] == 0
+    assert out["observations"] == []
 
 
 @pytest.mark.asyncio

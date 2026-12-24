@@ -4,12 +4,13 @@ Handles schema initialization, WAL mode, and provides upsert/query helpers
 for IOCs, OTX pulses, CISA vulnerabilities, and feed sync tracking.
 """
 
-import ast
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator, url_ranges
+from mcp_threatintel.evidence import feed_record_id, make_evidence_id, parse_record
+from mcp_threatintel.indicators import ip_port_prefix, normalize_indicator, spellings, url_ranges
 
 
 def _configure(conn: sqlite3.Connection) -> None:
@@ -31,7 +32,30 @@ def init_db(path: str) -> sqlite3.Connection:
     _configure(conn)
     conn.executescript(SCHEMA)
     migrate_feed_sync(conn)
+    # Adding a column does not read the rows. Filling it does: the poller's job.
+    _add_columns(conn, "iocs", "evidence_id TEXT", "retrieved_at TEXT")
+    _add_columns(conn, "pulses", "retrieved_at TEXT")
+    _add_columns(conn, "pulse_indicators", "evidence_id TEXT")
+    conn.commit()
     return conn
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, *columns: str) -> None:
+    """Add the columns that a cache from an older version lacks."""
+    present = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for column in columns:
+        if column.split()[0] in present:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        except sqlite3.OperationalError as exc:
+            # The server and the poller start together and share this file.
+            if "duplicate column" not in str(exc):
+                raise
+
+
+#: The ``user_version`` from which every row can be found by its evidence id.
+EVIDENCE_INDEXED = 3
 
 
 def migrate_cached_rows(conn: sqlite3.Connection) -> None:
@@ -40,7 +64,7 @@ def migrate_cached_rows(conn: sqlite3.Connection) -> None:
     Reads every row and can take minutes on a large cache. So the poller runs
     it and the server does not: the server must open its port at once, and a
     health check that times out would roll the upgrade back.
-    ``PRAGMA user_version`` marks it done. An interrupted run continues.
+    ``PRAGMA user_version`` marks each step done. An interrupted run continues.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version < 1:
@@ -56,6 +80,11 @@ def migrate_cached_rows(conn: sqlite3.Connection) -> None:
             " window_start = NULL WHERE source = 'otx'"
         )
         conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    # Every time: an older version, run again after a rollback, adds rows with no id.
+    index_evidence(conn)
+    if version < EVIDENCE_INDEXED:
+        conn.execute(f"PRAGMA user_version = {EVIDENCE_INDEXED}")
         conn.commit()
 
 
@@ -96,6 +125,8 @@ CREATE TABLE IF NOT EXISTS iocs (
     threat_type TEXT,
     raw_json TEXT,
     created_at TEXT DEFAULT (datetime('now')),
+    evidence_id TEXT,
+    retrieved_at TEXT,
     UNIQUE(indicator, source)
 );
 
@@ -124,7 +155,8 @@ CREATE TABLE IF NOT EXISTS pulses (
     malware_families TEXT,
     attack_ids TEXT,
     raw_json TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
+    created_at TEXT DEFAULT (datetime('now')),
+    retrieved_at TEXT
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS pulses_fts USING fts5(
@@ -137,6 +169,7 @@ CREATE TABLE IF NOT EXISTS pulse_indicators (
     pulse_id TEXT NOT NULL REFERENCES pulses(pulse_id),
     indicator TEXT NOT NULL,
     type TEXT NOT NULL,
+    evidence_id TEXT,
     UNIQUE(pulse_id, indicator)
 );
 
@@ -191,16 +224,25 @@ def upsert_ioc(conn: sqlite3.Connection, **kwargs) -> bool:
     kwargs["indicator"] = normalize_indicator(kwargs["indicator"])
     kwargs["first_seen"] = normalize_ts(kwargs.get("first_seen"))
     kwargs["last_seen"] = normalize_ts(kwargs.get("last_seen")) or kwargs["first_seen"]
+    record = feed_record_id(kwargs["source"], parse_record(kwargs.get("raw_json")))
+    kwargs["evidence_id"] = make_evidence_id(kwargs["source"], kwargs["indicator"], record)
+    kwargs["retrieved_at"] = _now()
     conn.execute(
         """INSERT INTO iocs (indicator, type, source, first_seen, last_seen,
-           tags, confidence, malware_family, threat_type, raw_json)
+           tags, confidence, malware_family, threat_type, raw_json,
+           evidence_id, retrieved_at)
            VALUES (:indicator, :type, :source, :first_seen, :last_seen,
-           :tags, :confidence, :malware_family, :threat_type, :raw_json)
+           :tags, :confidence, :malware_family, :threat_type, :raw_json,
+           :evidence_id, :retrieved_at)
            ON CONFLICT(indicator, source) DO UPDATE SET
              last_seen = COALESCE(:last_seen, last_seen),
              tags = COALESCE(:tags, tags),
              confidence = COALESCE(:confidence, confidence),
-             raw_json = :raw_json
+             malware_family = COALESCE(:malware_family, malware_family),
+             threat_type = COALESCE(:threat_type, threat_type),
+             raw_json = :raw_json,
+             evidence_id = :evidence_id,
+             retrieved_at = :retrieved_at
         """,
         kwargs,
     )
@@ -212,10 +254,10 @@ def upsert_pulse(conn: sqlite3.Connection, pulse: dict) -> None:
     conn.execute(
         """INSERT INTO pulses (pulse_id, name, description, author, created,
            modified, tags, tlp, references_list, adversary, targeted_countries,
-           malware_families, attack_ids, raw_json)
+           malware_families, attack_ids, raw_json, retrieved_at)
            VALUES (:pulse_id, :name, :description, :author, :created,
            :modified, :tags, :tlp, :references_list, :adversary,
-           :targeted_countries, :malware_families, :attack_ids, :raw_json)
+           :targeted_countries, :malware_families, :attack_ids, :raw_json, :retrieved_at)
            ON CONFLICT(pulse_id) DO UPDATE SET
              name = :name,
              description = :description,
@@ -229,9 +271,10 @@ def upsert_pulse(conn: sqlite3.Connection, pulse: dict) -> None:
              targeted_countries = :targeted_countries,
              malware_families = :malware_families,
              attack_ids = :attack_ids,
-             raw_json = :raw_json
+             raw_json = :raw_json,
+             retrieved_at = :retrieved_at
         """,
-        pulse,
+        {**pulse, "retrieved_at": _now()},
     )
 
 
@@ -242,9 +285,11 @@ def clear_pulse_indicators(conn: sqlite3.Connection, pulse_id: str) -> None:
 
 def upsert_pulse_indicator(conn: sqlite3.Connection, pulse_id: str, indicator: str, ioc_type: str) -> None:
     """Insert a pulse indicator (ignore duplicates)."""
+    indicator = normalize_indicator(indicator)
     conn.execute(
-        "INSERT OR IGNORE INTO pulse_indicators (pulse_id, indicator, type) VALUES (?, ?, ?)",
-        (pulse_id, normalize_indicator(indicator), ioc_type),
+        "INSERT OR IGNORE INTO pulse_indicators (pulse_id, indicator, type, evidence_id)"
+        " VALUES (?, ?, ?, ?)",
+        (pulse_id, indicator, ioc_type, make_evidence_id("otx", indicator, pulse_id)),
     )
 
 
@@ -292,13 +337,7 @@ def migrate_feed_sync(conn: sqlite3.Connection) -> None:
     if "last_success" in columns:
         return
     # last_success goes last: its presence means the migration finished.
-    for column in ("resume_page INTEGER", "window_start TEXT", "last_success TEXT"):
-        try:
-            conn.execute(f"ALTER TABLE feed_sync ADD COLUMN {column}")
-        except sqlite3.OperationalError as exc:
-            # The server and the poller start together and share this file.
-            if "duplicate column" not in str(exc):
-                raise
+    _add_columns(conn, "feed_sync", "resume_page INTEGER", "window_start TEXT", "last_success TEXT")
     conn.execute(
         # Not OTX: older builds read one page and moved on after failures, so its
         # last sync proves nothing. Left NULL, the next poll reads everything.
@@ -388,20 +427,45 @@ def rebuild_fts(conn: sqlite3.Connection) -> None:
 def lookup_indicator(conn: sqlite3.Connection, indicator: str) -> list[dict]:
     """Look up an indicator across all sources.
 
-    A bare IP also matches its ``ip:port`` entries.
+    A bare IP also matches its ``ip:port`` entries, and the other way round.
     """
+    return _match_indicator(conn, "SELECT * FROM iocs WHERE", "indicator", indicator)
+
+
+def _match_indicator(conn: sqlite3.Connection, select: str, column: str, indicator: str) -> list[dict]:
     normalized = normalize_indicator(indicator)
-    rows = conn.execute(
-        "SELECT * FROM iocs WHERE indicator = ?", (normalized,)
-    ).fetchall()
+    forms = spellings(normalized)
+    marks = ", ".join("?" * len(forms))
+    rows = conn.execute(f"{select} {column} IN ({marks})", forms).fetchall()
     prefix = ip_port_prefix(normalized)
     if prefix:
         # A range, not LIKE, so it uses the index. ";" is the character after ":".
         rows += conn.execute(
-            "SELECT * FROM iocs WHERE indicator >= ? AND indicator < ?",
-            (prefix, prefix[:-1] + ";"),
+            f"{select} {column} >= ? AND {column} < ?", (prefix, prefix[:-1] + ";")
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+#: One pulse indicator as an observation. It has no dates, so it carries its pulse's.
+_PULSE_LISTING = """SELECT pi.indicator, pi.type, pi.evidence_id, 'otx' AS source,
+    p.pulse_id, p.name AS pulse_name, p.description, p.author, p.adversary, p.tags,
+    p.malware_families, p.references_list, p.created AS first_seen,
+    p.modified AS last_seen, COALESCE(p.retrieved_at, p.created_at) AS retrieved_at
+    FROM pulse_indicators pi JOIN pulses p ON p.pulse_id = pi.pulse_id WHERE"""
+
+
+def evidence_is_indexed(conn: sqlite3.Connection) -> bool:
+    return conn.execute("PRAGMA user_version").fetchone()[0] >= EVIDENCE_INDEXED
+
+
+def row_by_evidence_id(conn: sqlite3.Connection, evidence_id: str) -> dict | None:
+    """The cached row with this evidence id."""
+    if evidence_id.startswith("otx:"):
+        select = _PULSE_LISTING.replace("p.pulse_id,", "p.pulse_id, p.raw_json AS record,", 1)
+        row = conn.execute(f"{select} pi.evidence_id = ?", (evidence_id,)).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM iocs WHERE evidence_id = ?", (evidence_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def lookup_urls_on_host(conn: sqlite3.Connection, host: str, limit: int = 20) -> tuple[list[dict], bool]:
@@ -417,13 +481,9 @@ def lookup_urls_on_host(conn: sqlite3.Connection, host: str, limit: int = 20) ->
             " ORDER BY last_seen DESC LIMIT ?",
             (low, high, limit + 1),
         ).fetchall()
-        # OTX indicators have no dates, so they carry their pulse's.
         rows += conn.execute(
-            """SELECT pi.indicator, pi.type, 'otx' AS source, p.modified AS last_seen,
-                      p.pulse_id, p.name AS pulse_name
-               FROM pulse_indicators pi JOIN pulses p ON p.pulse_id = pi.pulse_id
-               WHERE pi.indicator >= ? AND pi.indicator < ?
-               ORDER BY p.modified DESC LIMIT ?""",
+            f"{_PULSE_LISTING} pi.indicator >= ? AND pi.indicator < ?"
+            " ORDER BY p.modified DESC LIMIT ?",
             (low, high, limit + 1),
         ).fetchall()
     rows.sort(key=lambda r: r["last_seen"] or "", reverse=True)
@@ -432,16 +492,7 @@ def lookup_urls_on_host(conn: sqlite3.Connection, host: str, limit: int = 20) ->
 
 def lookup_indicator_in_pulses(conn: sqlite3.Connection, indicator: str) -> list[dict]:
     """Find OTX pulses containing a specific indicator."""
-    rows = conn.execute(
-        """SELECT p.pulse_id, p.name, p.author, p.created, p.tags, p.tlp, p.adversary
-           FROM pulse_indicators pi
-           JOIN pulses p ON pi.pulse_id = p.pulse_id
-           WHERE pi.indicator IN (?, ?)
-           GROUP BY p.pulse_id
-        """,
-        (normalize_indicator(indicator), indicator),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    return _match_indicator(conn, _PULSE_LISTING, "pi.indicator", indicator)
 
 
 def search_iocs_fts(conn: sqlite3.Connection, query: str, source: str = "", days: int = 30) -> list[dict]:
@@ -611,14 +662,7 @@ _CANONICAL_TS = "____-__-__T__:__:__+00:00"
 
 
 def _from_raw(raw: str | None, keys: tuple[str, ...]):
-    if not raw:
-        return None
-    try:
-        data = ast.literal_eval(raw)
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
+    data = parse_record(raw)
     for key in keys:
         if data.get(key):
             return data[key]
@@ -695,6 +739,49 @@ def migrate_indicators(conn: sqlite3.Connection) -> int:
         conn.execute("DELETE FROM iocs WHERE id = ?", (row_id,))
     conn.commit()
     return len(changed)
+
+
+def index_evidence(conn: sqlite3.Connection, batch: int = 2000) -> None:
+    """Give rows written by a version before 0.5.0 an evidence id and a JSON record.
+
+    An interrupted run continues: finished rows have an id. With nothing to do
+    the index answers at once.
+    """
+    last_id = 0
+    while True:
+        rows = conn.execute(
+            "SELECT id, indicator, source, raw_json, created_at FROM iocs"
+            " WHERE id > ? AND evidence_id IS NULL ORDER BY id LIMIT ?",
+            (last_id, batch),
+        ).fetchall()
+        if not rows:
+            break
+        last_id = rows[-1]["id"]
+        updates = []
+        for row in rows:
+            record = parse_record(row["raw_json"])
+            found = make_evidence_id(row["source"], row["indicator"], feed_record_id(row["source"], record))
+            raw = json.dumps(record) if record else row["raw_json"]
+            updates.append((found, normalize_ts(row["created_at"]), raw, row["id"]))
+        conn.executemany(
+            "UPDATE iocs SET evidence_id = ?, retrieved_at = ?, raw_json = ? WHERE id = ?", updates
+        )
+        conn.commit()
+
+    rows = conn.execute(
+        "SELECT id, pulse_id, indicator FROM pulse_indicators WHERE evidence_id IS NULL"
+    ).fetchall()
+    for row in rows:
+        indicator = normalize_indicator(row["indicator"])
+        updated = conn.execute(
+            "UPDATE OR IGNORE pulse_indicators SET indicator = ?, evidence_id = ? WHERE id = ?",
+            (indicator, make_evidence_id("otx", indicator, row["pulse_id"]), row["id"]),
+        )
+        if not updated.rowcount:  # The pulse already lists the normalised form.
+            conn.execute("DELETE FROM pulse_indicators WHERE id = ?", (row["id"],))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_iocs_evidence ON iocs(evidence_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pulse_ind_evidence ON pulse_indicators(evidence_id)")
+    conn.commit()
 
 
 def _now() -> str:

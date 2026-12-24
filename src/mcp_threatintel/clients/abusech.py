@@ -5,6 +5,7 @@ and generate an Auth-Key in your profile. Feodo Tracker JSON feed is still
 unauthenticated.
 """
 
+import json
 import logging
 
 from .base import BaseClient
@@ -64,7 +65,7 @@ class URLhausClient(BaseClient):
                 "confidence": None,
                 "malware_family": ",".join(u.get("tags", []) or []),
                 "threat_type": u.get("threat", ""),
-                "raw_json": str(u),
+                "raw_json": json.dumps(u),
             }
             for u in urls
             if u.get("url")
@@ -101,7 +102,7 @@ class MalwareBazaarClient(BaseClient):
                         "confidence": None,
                         "malware_family": s.get("signature", ""),
                         "threat_type": s.get("file_type", ""),
-                        "raw_json": str(s),
+                        "raw_json": json.dumps(s),
                     })
         return results
 
@@ -136,7 +137,7 @@ class ThreatFoxClient(BaseClient):
                 "confidence": i.get("confidence_level"),
                 "malware_family": i.get("malware", ""),
                 "threat_type": i.get("threat_type", ""),
-                "raw_json": str(i),
+                "raw_json": json.dumps(i),
             }
             for i in iocs
             if i.get("ioc")
@@ -167,7 +168,7 @@ class FeodoClient(BaseClient):
                 "confidence": None,
                 "malware_family": i.get("malware", ""),
                 "threat_type": "botnet_cc",
-                "raw_json": str(i),
+                "raw_json": json.dumps(i),
             }
             for i in ips
             if i.get("ip_address")

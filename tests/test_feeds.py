@@ -13,7 +13,6 @@ import pytest
 
 from mcp_threatintel import db, poller
 from mcp_threatintel.clients import otx
-from mcp_threatintel.clients.base import BaseClient
 from mcp_threatintel.indicators import normalize_indicator
 
 THREATFOX_ROWS = [
@@ -29,27 +28,6 @@ def conn(tmp_path):
     c = db.init_db(str(tmp_path / "t.db"))
     yield c
     c.close()
-
-
-@pytest.fixture()
-def upstream(monkeypatch):
-    """Route every client through ``state["handler"]`` and record the requests."""
-    state = {"requests": []}
-
-    def dispatch(request):
-        state["requests"].append(request)
-        return state["handler"](request)
-
-    original = BaseClient.__init__
-
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        self._rate_limit_delay = 0
-        self._client = httpx.AsyncClient(transport=httpx.MockTransport(dispatch))
-
-    monkeypatch.setattr(BaseClient, "__init__", init)
-    monkeypatch.setenv("OTX_API_KEY", "k")
-    return state
 
 
 def _reply(json, code=200):
@@ -150,7 +128,7 @@ def test_an_older_cache_is_normalised_once(tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM iocs").fetchone()[0] == 3
     assert found["a"]["first_seen"].startswith("2026-01-01")
     assert found["a"]["last_seen"].startswith("2026-01-05")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     conn.close()
 
 
