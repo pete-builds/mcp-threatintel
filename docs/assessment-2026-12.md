@@ -73,5 +73,4 @@ Star counts and dates were read from GitHub on 2026-12-24. Feature claims come f
 
 - Upstream feeds can be wrong or poisoned. Corroboration helps only if sources are independent, and abuse.ch feeds share an operator.
 - `pete-mcp-core` is a commit pin outside PyPI, so vulnerability scanners cannot see it.
-- Indicators cached before #62 with unusual letter case match only on their exact text.
 - No labelled data exists yet, so no accuracy, false positive or false negative rate is claimed.
