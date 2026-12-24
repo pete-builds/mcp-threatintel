@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts
+from mcp_threatintel.db import init_db, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, get_last_success, prune_vulnerabilities, _now
 
 load_dotenv()
 
@@ -119,11 +119,10 @@ async def poll_otx(conn):
     try:
         client = OtxClient(api_key)
 
-        # Get last sync time for delta
-        row = conn.execute("SELECT last_sync FROM feed_sync WHERE source = 'otx'").fetchone()
-        modified_since = row["last_sync"] if row else ""
-
-        pulses = await client.get_subscribed_pulses(modified_since=modified_since)
+        # Resume from the last poll that worked, not the last one tried.
+        started = _now()
+        modified_since = get_last_success(conn, "otx")
+        pulses, truncated = await client.get_subscribed_pulses(modified_since=modified_since)
         added = 0
         for p in pulses:
             shaped = client.shape_pulse(p)
@@ -134,7 +133,13 @@ async def poll_otx(conn):
                 upsert_pulse_indicator(conn, pulse_id, indicator, ioc_type)
             added += 1
         conn.commit()
-        update_feed_sync(conn, "otx", added)
+        if truncated:
+            update_feed_sync(
+                conn, "otx", added, status="partial", started=started,
+                error="Page limit reached: some subscribed pulses were not read",
+            )
+        else:
+            update_feed_sync(conn, "otx", added, started=started)
         logger.info("otx: upserted %d pulses", added)
         await client.close()
     except Exception as e:
@@ -151,6 +156,9 @@ async def poll_cisa_kev(conn):
         for v in vulns:
             upsert_vulnerability(conn, v)
             added += 1
+        withdrawn = prune_vulnerabilities(conn, {v["cve_id"] for v in vulns})
+        if withdrawn:
+            logger.info("cisa_kev: dropped %d withdrawn CVEs", withdrawn)
         conn.commit()
         update_feed_sync(conn, "cisa_kev", added)
         logger.info("cisa_kev: upserted %d vulnerabilities", added)

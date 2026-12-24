@@ -10,6 +10,9 @@ from .base import BaseClient
 
 logger = logging.getLogger("threatintel.otx")
 
+#: Pages read per poll. Bounds a first sync against a large subscription.
+MAX_PAGES = 100
+
 
 class OtxClient(BaseClient):
     """AlienVault OTX API client."""
@@ -21,21 +24,34 @@ class OtxClient(BaseClient):
             rate_limit=0.5,
         )
 
-    async def get_subscribed_pulses(self, modified_since: str = "", limit: int = 50) -> list[dict]:
-        """Get pulses from subscribed feeds.
+    async def get_subscribed_pulses(self, modified_since: str = "", limit: int = 50) -> tuple[list[dict], bool]:
+        """Get pulses from subscribed feeds, following every page.
 
         Args:
             modified_since: ISO timestamp to get only pulses modified after this time.
             limit: Max pulses per page.
+
+        Returns:
+            The pulses, and whether MAX_PAGES cut the list short.
         """
         params = {"limit": limit}
         if modified_since:
             params["modified_since"] = modified_since
 
-        data = await self.get("/api/v1/pulses/subscribed", params=params)
-        pulses = data.get("results", [])
-        logger.info("otx: fetched %d subscribed pulses", len(pulses))
-        return pulses
+        pulses = []
+        more = True
+        page = 0
+        while more and page < MAX_PAGES:
+            page += 1
+            data = await self.get(
+                "/api/v1/pulses/subscribed", params={**params, "page": page}
+            )
+            pulses.extend(data["results"])
+            # Ask for the next page by number: the "next" URL is upstream text,
+            # and following it would send the API key wherever it points.
+            more = bool(data.get("next"))
+        logger.info("otx: fetched %d subscribed pulses in %d pages", len(pulses), page)
+        return pulses, more
 
     async def get_pulse_detail(self, pulse_id: str) -> dict:
         """Get full details for a specific pulse."""

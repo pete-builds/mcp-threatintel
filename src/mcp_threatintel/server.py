@@ -208,10 +208,12 @@ async def lookup_ioc(indicator: str) -> str:
 
     Args:
         indicator: The IOC to look up. Can be an IP address, domain name,
-            file hash (MD5/SHA1/SHA256), or URL.
+            file hash (MD5/SHA1/SHA256), or URL. Case and defanging
+            (hxxp, [.]) do not matter. An IP also matches ip:port entries.
 
     Returns:
-        JSON with all matches grouped by source. Empty matches if clean.
+        JSON with all matches. An empty list means no cached feed lists the
+        indicator. It does not mean the indicator is safe.
     """
     with connect(DB_PATH) as conn:
         matches = lookup_indicator(conn, indicator)
@@ -314,8 +316,9 @@ async def lookup_cve(cve_id: str) -> str:
 async def get_feed_status() -> str:
     """Show sync status for all threat intelligence feeds.
 
-    Returns last sync time, record counts, and error status for each
-    data source. Use this to check if feeds are healthy and current.
+    Returns the last attempt (last_sync), the last attempt that worked
+    (last_success), record counts, and error status for each data source.
+    Status "partial" means some records were not read. Use this to check if feeds are healthy and current.
 
     Returns:
         JSON with per-source sync status and overall database stats.

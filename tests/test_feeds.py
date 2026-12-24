@@ -1,0 +1,234 @@
+"""Feed syncs: a refusal is an error, a gap is retried, a lookup does not miss.
+
+Drives the real poll functions with only the HTTP transport replaced.
+"""
+
+import asyncio
+import sqlite3
+
+import httpx
+import pytest
+
+from mcp_threatintel import db, poller
+from mcp_threatintel.clients import otx
+from mcp_threatintel.clients.base import BaseClient
+from mcp_threatintel.indicators import normalize_indicator
+
+THREATFOX_ROWS = [
+    {"ioc": "192.0.2.10:443", "ioc_type": "ip:port", "first_seen": "2026-12-01 00:00:00 UTC"},
+    {"ioc": "[2001:db8::1]:443", "ioc_type": "ip:port", "first_seen": "2026-12-01 00:00:00 UTC"},
+    {"ioc": "Evil.example", "ioc_type": "domain", "first_seen": "2026-12-01 00:00:00 UTC"},
+    {"ioc": "https://evil.example/Path", "ioc_type": "url", "first_seen": "2026-12-01 00:00:00 UTC"},
+]
+
+
+@pytest.fixture()
+def conn(tmp_path):
+    c = db.init_db(str(tmp_path / "t.db"))
+    yield c
+    c.close()
+
+
+@pytest.fixture()
+def upstream(monkeypatch):
+    """Route every client through ``state["handler"]`` and record the requests."""
+    state = {"requests": []}
+
+    def dispatch(request):
+        state["requests"].append(request)
+        return state["handler"](request)
+
+    original = BaseClient.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._rate_limit_delay = 0
+        self._client = httpx.AsyncClient(transport=httpx.MockTransport(dispatch))
+
+    monkeypatch.setattr(BaseClient, "__init__", init)
+    monkeypatch.setenv("OTX_API_KEY", "k")
+    return state
+
+
+def _reply(json, code=200):
+    return lambda request: httpx.Response(code, json=json)
+
+
+def _sync(conn, source):
+    row = conn.execute("SELECT * FROM feed_sync WHERE source = ?", (source,)).fetchone()
+    return dict(row)
+
+
+# --- Lookups --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "192.0.2.10", "192.0.2.10:443", " 192[.]0[.]2[.]10 ",
+        "2001:db8::1", "2001:DB8:0::1",
+        "evil.example", "EVIL.example", "evil[.]example", "evil.example.",
+        "hxxps://EVIL[.]example/Path",
+    ],
+)
+def test_lookup_finds_every_spelling(conn, upstream, query):
+    upstream["handler"] = _reply({"query_status": "ok", "data": THREATFOX_ROWS})
+    asyncio.run(poller.poll_threatfox(conn))
+    assert len(db.lookup_indicator(conn, query)) == 1
+
+
+@pytest.mark.parametrize(
+    "query", ["192.0.2.1", "192.0.2.100", "vil.example", "https://evil.example/path", ""]
+)
+def test_lookup_does_not_match_a_neighbour(conn, upstream, query):
+    upstream["handler"] = _reply({"query_status": "ok", "data": THREATFOX_ROWS})
+    asyncio.run(poller.poll_threatfox(conn))
+    assert db.lookup_indicator(conn, query) == []
+
+
+def test_rows_cached_before_normalisation_still_match(conn):
+    conn.execute(
+        "INSERT INTO iocs (indicator, type, source) VALUES ('OLD.example', 'domain', 'x')"
+    )
+    assert len(db.lookup_indicator(conn, "OLD.example")) == 1
+
+
+def test_ip_lookup_uses_the_index(conn):
+    plan = conn.execute(
+        "EXPLAIN QUERY PLAN SELECT * FROM iocs WHERE indicator >= '192.0.2.1:' AND indicator < '192.0.2.1;'"
+    ).fetchone()["detail"]
+    assert "USING INDEX" in plan
+
+
+def test_normalize_is_idempotent():
+    for row in THREATFOX_ROWS:
+        once = normalize_indicator(row["ioc"])
+        assert normalize_indicator(once) == once
+
+
+# --- Refusals -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "poll,source",
+    [
+        (poller.poll_urlhaus, "urlhaus"),
+        (poller.poll_malwarebazaar, "malwarebazaar"),
+        (poller.poll_threatfox, "threatfox"),
+        (poller.poll_feodo, "feodo"),
+        (poller.poll_cisa_kev, "cisa_kev"),
+        (poller.poll_otx, "otx"),
+    ],
+)
+@pytest.mark.parametrize(
+    "body,code",
+    [({"query_status": "unknown_auth_key"}, 200), ({}, 200), ({}, 503)],
+)
+def test_a_refusal_is_an_error_and_not_a_sync(conn, upstream, poll, source, body, code):
+    upstream["handler"] = _reply(body, code)
+    asyncio.run(poll(conn))
+    row = _sync(conn, source)
+    assert row["status"] == "error" and row["error_message"]
+    assert row["last_success"] is None
+
+
+def test_no_results_is_a_good_sync(conn, upstream):
+    upstream["handler"] = _reply({"query_status": "no_result"})
+    asyncio.run(poller.poll_threatfox(conn))
+    assert _sync(conn, "threatfox")["status"] == "ok"
+
+
+# --- OTX cursor and pages -------------------------------------------------
+
+
+def _pulse(n):
+    return {
+        "id": str(n), "name": f"p{n}",
+        "indicators": [{"indicator": f"p{n}.example", "type": "domain"}],
+    }
+
+
+def test_otx_retries_the_window_a_failure_left(conn, upstream):
+    good = _reply({"results": [], "next": None})
+    upstream["handler"] = good
+    asyncio.run(poller.poll_otx(conn))
+    first = _sync(conn, "otx")["last_success"]
+
+    upstream["handler"] = _reply({}, 500)
+    asyncio.run(poller.poll_otx(conn))
+    assert _sync(conn, "otx")["last_success"] == first
+
+    upstream["handler"] = good
+    asyncio.run(poller.poll_otx(conn))
+    assert upstream["requests"][-1].url.params["modified_since"] == first
+    assert _sync(conn, "otx")["last_success"] > first
+
+
+def test_otx_reads_every_page_without_following_the_next_url(conn, upstream):
+    def handler(request):
+        page = int(request.url.params["page"])
+        more = "https://attacker.example/?page=2" if page < 3 else None
+        return httpx.Response(200, json={"results": [_pulse(page)], "next": more})
+
+    upstream["handler"] = handler
+    asyncio.run(poller.poll_otx(conn))
+    assert {r.url.host for r in upstream["requests"]} == {"otx.alienvault.com"}
+    assert len(db.lookup_indicator_in_pulses(conn, "P3.example")) == 1
+    row = _sync(conn, "otx")
+    assert (row["status"], row["records_total"]) == ("ok", 3)
+
+
+def test_otx_page_limit_is_reported(conn, upstream, monkeypatch):
+    monkeypatch.setattr(otx, "MAX_PAGES", 2)
+    upstream["handler"] = _reply({"results": [_pulse(1)], "next": "more"})
+    asyncio.run(poller.poll_otx(conn))
+    row = _sync(conn, "otx")
+    assert row["status"] == "partial" and row["last_success"]
+
+
+# --- KEV ------------------------------------------------------------------
+
+
+def _kev(*cves, ransomware="Unknown"):
+    return _reply(
+        {"vulnerabilities": [{"cveID": c, "knownRansomwareCampaignUse": ransomware} for c in cves]}
+    )
+
+
+def test_kev_revisions_and_withdrawals_reach_the_cache(conn, upstream):
+    upstream["handler"] = _kev("CVE-2099-0001", "CVE-2099-0002", "CVE-2099-0003")
+    asyncio.run(poller.poll_cisa_kev(conn))
+    upstream["handler"] = _kev("CVE-2099-0001", "CVE-2099-0002", ransomware="Known")
+    asyncio.run(poller.poll_cisa_kev(conn))
+    assert db.lookup_cve(conn, "CVE-2099-0001")["known_ransomware"] == "Known"
+    assert db.lookup_cve(conn, "CVE-2099-0003") is None
+    assert _sync(conn, "cisa_kev")["records_total"] == 2
+
+
+def test_a_collapsed_kev_catalog_removes_nothing(conn, upstream):
+    upstream["handler"] = _kev(*(f"CVE-2099-000{n}" for n in range(5)))
+    asyncio.run(poller.poll_cisa_kev(conn))
+    upstream["handler"] = _kev("CVE-2099-0000")
+    asyncio.run(poller.poll_cisa_kev(conn))
+    assert _sync(conn, "cisa_kev")["status"] == "error"
+    assert db.lookup_cve(conn, "CVE-2099-0004")
+
+
+# --- Migration ------------------------------------------------------------
+
+
+def test_an_older_cache_keeps_its_good_syncs_only(tmp_path):
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.executescript(
+        """CREATE TABLE feed_sync (source TEXT PRIMARY KEY, last_sync TEXT NOT NULL,
+             records_added INTEGER, records_total INTEGER, status TEXT, error_message TEXT);
+           INSERT INTO feed_sync VALUES ('otx', '2026-12-01', 0, 0, 'ok', NULL);
+           INSERT INTO feed_sync VALUES ('feodo', '2026-12-02', 0, 0, 'error', 'x');"""
+    )
+    old.close()
+    for _ in range(2):  # Idempotent.
+        conn = db.init_db(path)
+        assert db.get_last_success(conn, "otx") == "2026-12-01"
+        assert db.get_last_success(conn, "feodo") == ""
+        conn.close()

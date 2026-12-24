@@ -17,6 +17,27 @@ def _abusech_headers(api_key: str) -> dict:
     return {"Auth-Key": api_key} if api_key else {}
 
 
+class FeedError(Exception):
+    """The feed answered, but not with data."""
+
+
+def _records(data, key: str, feed: str) -> list[dict]:
+    """Return the records, or raise if the feed refused the query.
+
+    abuse.ch can answer a rejected key or a bad query with HTTP 200 and says so
+    only in ``query_status``. Read as "no records", that hides an outage.
+    """
+    status = data.get("query_status") if isinstance(data, dict) else None
+    if status in ("no_result", "no_results"):
+        return []
+    if status != "ok":
+        raise FeedError(f"{feed} refused the query: {status or 'unexpected response'}")
+    records = data.get(key)
+    if not isinstance(records, list):
+        raise FeedError(f"{feed} sent no record list")
+    return records
+
+
 class URLhausClient(BaseClient):
     """URLhaus: malicious URL database."""
 
@@ -30,7 +51,7 @@ class URLhausClient(BaseClient):
     async def get_recent(self, limit: int = 1000) -> list[dict]:
         """Get recent malicious URLs."""
         data = await self.get(f"/v1/urls/recent/limit/{limit}/")
-        urls = data.get("urls", [])
+        urls = _records(data, "urls", "URLhaus")
         logger.info("urlhaus: fetched %d recent URLs", len(urls))
         return [
             {
@@ -63,9 +84,7 @@ class MalwareBazaarClient(BaseClient):
     async def get_recent(self, limit: int = 100) -> list[dict]:
         """Get recent malware samples."""
         data = await self.post("/api/v1/", data={"query": "get_recent", "selector": str(limit)})
-        samples = data.get("data", [])
-        if not isinstance(samples, list):
-            samples = []
+        samples = _records(data, "data", "MalwareBazaar")
         logger.info("malwarebazaar: fetched %d recent samples", len(samples))
         results = []
         for s in samples:
@@ -100,9 +119,7 @@ class ThreatFoxClient(BaseClient):
     async def get_recent(self, days: int = 1) -> list[dict]:
         """Get recent IOCs."""
         data = await self.post("/api/v1/", json_data={"query": "get_iocs", "days": days})
-        iocs = data.get("data", [])
-        if not isinstance(iocs, list):
-            iocs = []
+        iocs = _records(data, "data", "ThreatFox")
         logger.info("threatfox: fetched %d IOCs (last %d days)", len(iocs), days)
         return [
             {
@@ -135,7 +152,9 @@ class FeodoClient(BaseClient):
     async def get_blocklist(self) -> list[dict]:
         """Get the recommended C2 IP blocklist."""
         data = await self.get("/downloads/ipblocklist_recommended.json")
-        ips = data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            raise FeedError("Feodo Tracker sent no record list")
+        ips = data
         logger.info("feodo: fetched %d C2 IPs", len(ips))
         return [
             {
