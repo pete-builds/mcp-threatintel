@@ -4,7 +4,6 @@ Handles schema initialization, WAL mode, and provides upsert/query helpers
 for IOCs, OTX pulses, CISA vulnerabilities, and feed sync tracking.
 """
 
-import ast
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -65,7 +64,7 @@ def migrate_cached_rows(conn: sqlite3.Connection) -> None:
     Reads every row and can take minutes on a large cache. So the poller runs
     it and the server does not: the server must open its port at once, and a
     health check that times out would roll the upgrade back.
-    ``PRAGMA user_version`` marks it done. An interrupted run continues.
+    ``PRAGMA user_version`` marks each step done. An interrupted run continues.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version < 1:
@@ -82,8 +81,9 @@ def migrate_cached_rows(conn: sqlite3.Connection) -> None:
         )
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
+    # Every time: an older version, run again after a rollback, adds rows with no id.
+    index_evidence(conn)
     if version < EVIDENCE_INDEXED:
-        index_evidence(conn)
         conn.execute(f"PRAGMA user_version = {EVIDENCE_INDEXED}")
         conn.commit()
 
@@ -661,17 +661,8 @@ _RAW_LAST_KEYS = ("last_seen", "last_seen_utc", "last_online")
 _CANONICAL_TS = "____-__-__T__:__:__+00:00"
 
 
-def _parse_repr(raw: str | None) -> dict:
-    """A record stored before 0.5.0, as Python text and not JSON."""
-    try:
-        data = ast.literal_eval(raw or "")
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _from_raw(raw: str | None, keys: tuple[str, ...]):
-    data = _parse_repr(raw)
+    data = parse_record(raw)
     for key in keys:
         if data.get(key):
             return data[key]
@@ -751,9 +742,10 @@ def migrate_indicators(conn: sqlite3.Connection) -> int:
 
 
 def index_evidence(conn: sqlite3.Connection, batch: int = 2000) -> None:
-    """Give rows cached before 0.5.0 an evidence id and a JSON record.
+    """Give rows written by a version before 0.5.0 an evidence id and a JSON record.
 
-    An interrupted run continues: finished rows have an id.
+    An interrupted run continues: finished rows have an id. With nothing to do
+    the index answers at once.
     """
     last_id = 0
     while True:
@@ -767,7 +759,7 @@ def index_evidence(conn: sqlite3.Connection, batch: int = 2000) -> None:
         last_id = rows[-1]["id"]
         updates = []
         for row in rows:
-            record = parse_record(row["raw_json"]) or _parse_repr(row["raw_json"])
+            record = parse_record(row["raw_json"])
             found = make_evidence_id(row["source"], row["indicator"], feed_record_id(row["source"], record))
             raw = json.dumps(record) if record else row["raw_json"]
             updates.append((found, normalize_ts(row["created_at"]), raw, row["id"]))
@@ -781,11 +773,12 @@ def index_evidence(conn: sqlite3.Connection, batch: int = 2000) -> None:
     ).fetchall()
     for row in rows:
         indicator = normalize_indicator(row["indicator"])
-        # Ignored when the pulse already lists the normalised form.
-        conn.execute(
+        updated = conn.execute(
             "UPDATE OR IGNORE pulse_indicators SET indicator = ?, evidence_id = ? WHERE id = ?",
             (indicator, make_evidence_id("otx", indicator, row["pulse_id"]), row["id"]),
         )
+        if not updated.rowcount:  # The pulse already lists the normalised form.
+            conn.execute("DELETE FROM pulse_indicators WHERE id = ?", (row["id"],))
     conn.execute("CREATE INDEX IF NOT EXISTS idx_iocs_evidence ON iocs(evidence_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pulse_ind_evidence ON pulse_indicators(evidence_id)")
     conn.commit()

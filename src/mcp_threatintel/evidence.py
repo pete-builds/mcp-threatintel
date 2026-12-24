@@ -7,6 +7,7 @@ Two rules hold everywhere here. ``reasons`` and ``limitations`` are written by
 this code and never quote a feed. Feed text goes under ``untrusted_text`` only.
 """
 
+import ast
 import hashlib
 import json
 import re
@@ -59,12 +60,18 @@ def kind_of(ioc_type: str | None) -> str:
 
 
 def parse_record(raw: str | None) -> dict:
-    """The stored upstream record, or {} if it cannot be read."""
-    try:
-        record = json.loads(raw or "")
-    except ValueError:
-        return {}
-    return record if isinstance(record, dict) else {}
+    """The stored upstream record, or {} if it cannot be read.
+
+    Versions before 0.5.0 stored Python text and not JSON. Such rows come back
+    after a rollback, so both forms are read.
+    """
+    for parse in (json.loads, ast.literal_eval):
+        try:
+            record = parse(raw or "")
+        except Exception:
+            continue
+        return record if isinstance(record, dict) else {}
+    return {}
 
 
 def make_evidence_id(source: str, indicator: str, record: str) -> str:

@@ -208,6 +208,30 @@ def test_an_older_cache_gets_evidence_ids_and_json_records(tmp_path):
     conn.close()
 
 
+def test_rows_written_by_an_older_version_after_a_rollback(conn, upstream, monkeypatch):
+    case = {"threatfox": [{"ioc": "evil.example", "ioc_type": "domain", "age_days": 1}]}
+    _load(conn, upstream, monkeypatch, case)
+    old = str({"id": "42", "last_seen": None})
+    # 0.4.2 adds a row, changes one in place, and knows no evidence ids.
+    conn.execute("UPDATE iocs SET raw_json = ?", (old,))
+    conn.execute(
+        "INSERT INTO iocs (indicator, type, source, raw_json) VALUES ('new.example', 'domain', 'threatfox', ?)", (old,)
+    )
+    conn.commit()
+    db.migrate_cached_rows(conn)
+    for name in ("evil.example", "new.example"):
+        (o,) = look_up_indicator(conn, name, NOW)["observations"]
+        assert o["reference"] == "https://threatfox.abuse.ch/ioc/42/"
+        assert find_evidence(conn, o["evidence_id"], NOW)["status"] == "found"
+
+
+def test_finding_rows_without_an_id_uses_the_index(conn):
+    plan = conn.execute(
+        "EXPLAIN QUERY PLAN SELECT id FROM iocs WHERE id > 0 AND evidence_id IS NULL ORDER BY id LIMIT 5"
+    ).fetchone()["detail"]
+    assert "idx_iocs_evidence" in plan
+
+
 @pytest.mark.parametrize("bad", ["", "threatfox", "threatfox:XYZ", "threatfox:0123456789abcdef' OR 1=1"])
 def test_a_malformed_evidence_id_is_refused(conn, bad):
     assert find_evidence(conn, bad, NOW)["status"] == "query_failed"
