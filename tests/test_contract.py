@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from conftest import urlhaus_export
 
 from mcp_threatintel import db, poller, server
 from mcp_threatintel import evidence as ev
@@ -61,6 +62,8 @@ def _feeds(request):
              "dateAdded": _ago(days=400)[:10], "dueDate": "2099-01-22", "knownRansomwareCampaignUse": "Known"},
         ]
         return httpx.Response(200, json={"vulnerabilities": rows})
+    if "urlhaus" in path:
+        return httpx.Response(200, content=urlhaus_export(newest_days=0.9))
     if "feodo" in path:
         return httpx.Response(200, json=[])
     return httpx.Response(200, json={"query_status": "no_results"})

@@ -23,8 +23,8 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, clear_pulse_indicators, prune_vulnerabilities
-from mcp_threatintel.evidence import parse_time
+from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, get_feed_status, mark_attempt, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
 
 load_dotenv()
 
@@ -34,61 +34,111 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("threatintel.poller")
+# These log request URLs and response headers. The URLhaus export URL holds the key.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 DB_PATH = os.getenv("DB_PATH", "/data/threatintel.db")
 ABUSECH_API_KEY = os.getenv("ABUSECH_API_KEY", "")
 
-#: The most records these APIs return in one read. URLhaus also stops at 3 days.
-URLHAUS_WINDOW = 1000
-URLHAUS_REACH = timedelta(days=3)
+#: The URLhaus export holds 30 days. The first of them can be incomplete.
+URLHAUS_REACH = timedelta(days=29)
+#: abuse.ch asks for no more than one download every 5 minutes. The hourly loop
+#: is far below that, but a container that keeps restarting is not.
+URLHAUS_MIN_INTERVAL = timedelta(minutes=5)
+URLHAUS_TIMEOUT = 600
+URLHAUS_BATCH = 2000
+
+#: The most records MalwareBazaar returns in one read.
 BAZAAR_WINDOW = 100
 
 #: Bounds one poll of a large subscription. The next poll continues from there.
 OTX_PAGES_PER_POLL = 100
 
 
-def _window_missed_some(
-    conn, source: str, iocs: list[dict], limit: int, reach: timedelta | None = None
-) -> bool:
+def _window_missed_some(conn, source: str, iocs: list[dict], limit: int) -> bool:
     """Whether a "latest N records" feed published records that this read missed.
 
-    True when the window is full and its oldest record is newer than the last
-    sync, or when that sync is further back than the feed reaches.
+    True when the window is full and its oldest record is newer than the last sync.
     """
     last = parse_time(get_last_success(conn, source))
-    if last and reach and datetime.now(timezone.utc) - last > reach:
-        return True
     # MalwareBazaar gives up to three rows, one per hash, for one record.
     records = {ioc["raw_json"]: parse_time(normalize_ts(ioc["first_seen"])) for ioc in iocs}
     dates = [when for when in records.values() if when]
     return bool(last and dates and len(records) >= limit and min(dates) > last)
 
 
-def _record_sync(conn, source: str, added: int, started: str, gap: bool) -> None:
-    note = "The feed published records that one read cannot return, so some were missed" if gap else None
-    if gap:
+def _record_sync(conn, source: str, added: int, started: str, gap: bool, skipped: int = 0) -> None:
+    notes = ["The feed published records that one read cannot return, so some were missed"] if gap else []
+    if skipped:
+        notes.append(f"Skipped {skipped} malformed records")
+    note = "; ".join(notes) or None
+    if note:
         logger.warning("%s: %s", source, note)
-    update_feed_sync(conn, source, added, status="partial" if gap else "ok", error=note, started=started, gap=gap)
+    update_feed_sync(conn, source, added, status="partial" if note else "ok", error=note, started=started, gap=gap)
+
+
+def _store_iocs(conn, iocs: list[dict]) -> int:
+    for ioc in iocs:
+        upsert_ioc(conn, **ioc)
+    conn.commit()
+    return len(iocs)
+
+
+def _export_gap(conn, oldest: datetime | None, newest: datetime | None, now: datetime) -> bool:
+    """Whether URLs left the export before this read. Raises if it is not the whole export."""
+    if not oldest or now - newest > SYNC_MAX_AGE:
+        raise ValueError("URLhaus export has no URL from the last 24 hours")
+    last = parse_time(get_last_success(conn, "urlhaus"))
+    short = now - oldest < URLHAUS_REACH
+    if short and (not last or oldest > last):
+        raise ValueError("URLhaus export does not reach back to the last sync")
+    return bool(last and oldest > last)
 
 
 async def poll_urlhaus(conn):
-    """Poll URLhaus for recent malicious URLs."""
-    started = datetime.now(timezone.utc).isoformat()
+    """Poll URLhaus for every URL added in the last 30 days.
+
+    Rows are committed in batches, so a download that breaks off keeps what it
+    brought. Only a whole export counts as a sync.
+    """
+    now = datetime.now(timezone.utc)
+    feeds = {feed["source"]: feed for feed in get_feed_status(conn)}
+    tried = parse_time(feeds.get("urlhaus", {}).get("last_sync"))
+    if tried and timedelta(0) <= now - tried < URLHAUS_MIN_INTERVAL:
+        logger.info("urlhaus: read less than 5 minutes ago, skipping")
+        return
+    mark_attempt(conn, "urlhaus")
+
+    added = skipped = 0
+    oldest = newest = None
+    batch = []
+    client = URLhausClient(api_key=ABUSECH_API_KEY)
     try:
-        client = URLhausClient(api_key=ABUSECH_API_KEY)
-        iocs = await client.get_recent(limit=URLHAUS_WINDOW)
-        gap = _window_missed_some(conn, "urlhaus", iocs, URLHAUS_WINDOW, URLHAUS_REACH)
-        added = 0
-        for ioc in iocs:
-            upsert_ioc(conn, **ioc)
-            added += 1
-        conn.commit()
-        _record_sync(conn, "urlhaus", added, started, gap)
+        async with asyncio.timeout(URLHAUS_TIMEOUT):
+            async for ioc in client.stream_recent():
+                if ioc is None:
+                    skipped += 1
+                    continue
+                when = parse_time(ioc["first_seen"])
+                oldest = min(oldest or when, when)
+                newest = max(newest or when, when)
+                batch.append(ioc)
+                if len(batch) >= URLHAUS_BATCH:
+                    added += _store_iocs(conn, batch)
+                    batch = []
+        added += _store_iocs(conn, batch)
+        if skipped * 100 > added:
+            raise ValueError(f"{skipped} of {added + skipped} rows in the URLhaus export could not be read")
+        gap = _export_gap(conn, oldest, newest, now)
+        _record_sync(conn, "urlhaus", added, now.isoformat(), gap, skipped)
         logger.info("urlhaus: upserted %d IOCs", added)
-        await client.close()
     except Exception as e:
-        logger.error("urlhaus poll failed: %s", e)
-        update_feed_sync(conn, "urlhaus", 0, status="error", error=str(e))
+        reason = str(e) or type(e).__name__  # A timeout has no text.
+        logger.error("urlhaus poll failed: %s", reason)
+        update_feed_sync(conn, "urlhaus", added, status="error", error=reason)
+    finally:
+        await client.close()
 
 
 async def poll_malwarebazaar(conn):

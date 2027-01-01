@@ -77,7 +77,7 @@ threatintel-poller (mcp_threatintel.poller)
     (syncs hourly by default)
 ```
 
-The poller runs as a separate container and syncs threat feeds into a shared SQLite database. The MCP server reads from the cache for fast lookups, with live API calls only for on-demand services (LeakCheck, HIBP).
+The poller runs as a separate container and syncs threat feeds into a shared SQLite database. The MCP server reads from the cache for fast lookups, with live API calls only for on-demand services (LeakCheck, HIBP). Each hourly sync downloads the 30-day URLhaus export, about 58 MB.
 
 ---
 

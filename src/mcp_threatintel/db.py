@@ -87,6 +87,12 @@ def migrate_cached_rows(conn: sqlite3.Connection) -> None:
     if version < EVIDENCE_INDEXED:
         conn.execute(f"PRAGMA user_version = {EVIDENCE_INDEXED}")
         conn.commit()
+    if version < 4:
+        # Up to 0.5.0 URLhaus was read 1,000 records at a time, with gaps. The
+        # export brings those back, so forget the gap and wait for a whole read.
+        conn.execute("DELETE FROM feed_sync WHERE source = 'urlhaus'")
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
 
 
 @contextmanager
@@ -377,6 +383,17 @@ def get_last_success(conn: sqlite3.Connection, source: str) -> str:
         "SELECT last_success FROM feed_sync WHERE source = ?", (source,)
     ).fetchone()
     return (row["last_success"] if row else None) or ""
+
+
+def mark_attempt(conn: sqlite3.Connection, source: str) -> None:
+    """Record that a read begins, so one that kills the process still counts."""
+    conn.execute(
+        "INSERT INTO feed_sync (source, last_sync, status, error_message)"
+        " VALUES (?, ?, 'error', 'The first read has not finished')"
+        " ON CONFLICT(source) DO UPDATE SET last_sync = excluded.last_sync",
+        (source, _now()),
+    )
+    conn.commit()
 
 
 def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None, gap: bool = False) -> None:

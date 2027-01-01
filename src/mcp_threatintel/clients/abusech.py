@@ -5,8 +5,15 @@ and generate an Auth-Key in your profile. Feodo Tracker JSON feed is still
 unauthenticated.
 """
 
+import csv
 import json
 import logging
+from collections.abc import AsyncIterator
+from urllib.parse import quote
+
+import httpx
+
+from mcp_threatintel.evidence import parse_time
 
 from .base import BaseClient
 
@@ -39,37 +46,99 @@ def _records(data, key: str, feed: str) -> list[dict]:
     return records
 
 
+#: The export was about 58 MB in December 2026.
+EXPORT_MAX_BYTES = 256 * 1024 * 1024
+EXPORT_MAX_LINE = 64 * 1024
+EXPORT_COLUMNS = {"id", "dateadded", "url", "threat", "tags"}
+
+
 class URLhausClient(BaseClient):
     """URLhaus: malicious URL database."""
 
     def __init__(self, api_key: str = ""):
-        super().__init__(
-            "https://urlhaus-api.abuse.ch",
-            headers=_abusech_headers(api_key),
-            rate_limit=1.0,
-        )
+        super().__init__("https://urlhaus-api.abuse.ch", rate_limit=1.0)
+        self._api_key = api_key
 
-    async def get_recent(self, limit: int = 1000) -> list[dict]:
-        """Get recent malicious URLs."""
-        data = await self.get(f"/v1/urls/recent/limit/{limit}/")
-        urls = _records(data, "urls", "URLhaus")
-        logger.info("urlhaus: fetched %d recent URLs", len(urls))
-        return [
-            {
-                "indicator": u.get("url"),
-                "type": "url",
-                "source": "urlhaus",
-                "first_seen": u.get("date_added"),
-                "last_seen": u.get("date_added"),
-                "tags": ",".join(u.get("tags", []) or []),
-                "confidence": None,
-                "malware_family": ",".join(u.get("tags", []) or []),
-                "threat_type": u.get("threat", ""),
-                "raw_json": json.dumps(u),
-            }
-            for u in urls
-            if u.get("url")
-        ]
+    async def stream_recent(self) -> AsyncIterator[dict | None]:
+        """Every URL added in the last 30 days, one at a time. None is an unreadable row.
+
+        The URL holds the key, and httpx repeats the URL in its errors. So no
+        httpx error leaves this method, not even as the cause of another one.
+        Redirects are not followed: the key goes to this host only.
+        """
+        if not self._api_key:
+            raise FeedError("ABUSECH_API_KEY is not set")
+        url = f"{self.base_url}/v2/files/exports/{quote(self._api_key, safe='')}/recent.csv"
+        failure = None
+        try:
+            async with self._client.stream("GET", url, follow_redirects=False) as resp:
+                if resp.status_code != 200:
+                    raise FeedError(f"URLhaus export: HTTP {resp.status_code}")
+                async for ioc in _read_export(resp):
+                    yield ioc
+        except httpx.HTTPError as exc:
+            failure = self.failure_reason(exc)
+        if failure:
+            raise FeedError(f"URLhaus export: {failure}")
+
+
+async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | None]:
+    columns: list[str] = []
+    size = 0
+    tail = b""
+    async for chunk in resp.aiter_bytes():
+        size += len(chunk)
+        *lines, tail = (tail + chunk).split(b"\n")
+        if size > EXPORT_MAX_BYTES or len(tail) > EXPORT_MAX_LINE:
+            raise FeedError("URLhaus export is larger than expected")
+        for line in lines:
+            if line.startswith(b"#") or not columns:
+                # The column names are in a comment line.
+                text = line.decode("utf-8", "replace").strip("# \r")
+                names = [name.strip(' "') for name in text.split(",")]
+                if EXPORT_COLUMNS <= set(names):
+                    columns = names
+                elif text and not line.startswith(b"#"):
+                    raise FeedError("URLhaus export has no column names this code knows")
+            elif line.strip():
+                yield _export_row(columns, line)
+    if not columns:
+        raise FeedError("URLhaus export has no column names this code knows")
+    if tail.strip() and not tail.startswith(b"#"):
+        last = _export_row(columns, tail)
+        if last is None:
+            raise FeedError("URLhaus export ends in the middle of a row")
+        yield last
+
+
+def _export_row(columns: list[str], line: bytes) -> dict | None:
+    """One line of the export, or None if it is malformed."""
+    try:
+        (values,) = csv.reader([line.decode().rstrip("\r")], strict=True)
+    except (csv.Error, ValueError):  # ValueError covers text that is not UTF-8.
+        return None
+    if len(values) != len(columns):
+        return None
+    row = {k: None if v in ("", "None") else v for k, v in zip(columns, values)}
+    added = (row.pop("dateadded") or "").removesuffix(" UTC")
+    if not (row["id"] or "").isdigit() or not row["url"] or not parse_time(added):
+        return None
+    tags = [t.strip() for t in (row["tags"] or "").split(",") if t.strip()]
+    # Stored under the names the URLhaus API uses, like the records cached before.
+    record = {**row, "date_added": added, "tags": tags, "urlhaus_reference": row.get("urlhaus_link")}
+    record.pop("urlhaus_link", None)
+    return {
+        "indicator": row["url"],
+        "type": "url",
+        "source": "urlhaus",
+        "first_seen": added,
+        "last_seen": added,
+        "tags": ",".join(tags),
+        "confidence": None,
+        "malware_family": ",".join(tags),
+        "threat_type": row["threat"] or "",
+        "raw_json": json.dumps(record),
+    }
 
 
 class MalwareBazaarClient(BaseClient):

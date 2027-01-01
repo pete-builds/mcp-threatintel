@@ -1,0 +1,344 @@
+"""The URLhaus export: read whole or not counted, and the key in its URL stays secret.
+
+A local HTTP server stands in for abuse.ch. Everything here is synthetic.
+"""
+
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from conftest import URLHAUS_HEADER, urlhaus_export, urlhaus_rows
+
+from mcp_threatintel import db, poller, server
+from mcp_threatintel.clients import abusech
+from mcp_threatintel.clients.base import BaseClient
+from mcp_threatintel.evidence import coverage
+
+KEY = "canary-key-5f1d"
+SRC = Path(__file__).resolve().parent.parent / "src"
+
+
+@pytest.fixture()
+def conn(tmp_path):
+    c = db.init_db(str(tmp_path / "t.db"))
+    yield c
+    c.close()
+
+
+@pytest.fixture()
+def abuse(monkeypatch):
+    """The stand-in. ``state["answer"]`` writes the reply."""
+    state = {"paths": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["paths"].append(self.path)
+            try:
+                state["answer"](self)
+            except OSError:
+                pass  # The client hung up, which some tests want.
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    state["url"] = f"http://127.0.0.1:{httpd.server_port}"
+    original = BaseClient.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.base_url = state["url"]
+
+    monkeypatch.setattr(BaseClient, "__init__", init)
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
+    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(0))
+    yield state
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _send(body, code=200, declared=None, headers=()):
+    """``declared`` is the Content-Length. 0 sends none, so the end is not marked."""
+
+    def answer(handler):
+        handler.send_response(code)
+        for name, value in headers:
+            handler.send_header(name, value)
+        if declared != 0:
+            handler.send_header("Content-Length", str(declared or len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    return answer
+
+
+def _redirect(handler):
+    _send(b"", 302, headers=[("Location", f"{handler.path}?again")])(handler)
+
+
+def _drop(handler):
+    handler.connection.close()
+
+
+def _echo(handler):
+    _send(f"<p>bad key in {handler.path}</p>".encode())(handler)
+
+
+def _poll(conn):
+    asyncio.run(poller.poll_urlhaus(conn))
+    return dict(conn.execute("SELECT * FROM feed_sync WHERE source = 'urlhaus'").fetchone())
+
+
+def _count(conn):
+    return conn.execute("SELECT COUNT(*) FROM iocs").fetchone()[0]
+
+
+def _ago(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
+# --- A whole export -------------------------------------------------------
+
+
+def test_every_url_in_the_export_is_stored(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(count=4500))
+    row = _poll(conn)
+    assert abuse["paths"] == [f"/v2/files/exports/{KEY}/recent.csv"]
+    assert (row["status"], row["records_added"], _count(conn)) == ("ok", 4500, 4500)
+    (found,) = db.lookup_indicator(conn, "http://h7.example/a,b")
+    assert (found["tags"], found["threat_type"]) == ("elf,Mozi", "malware_download")
+    assert found["first_seen"] == found["last_seen"] and found["first_seen"].endswith("+00:00")
+    record = json.loads(found["raw_json"])
+    # The names that records from the API had.
+    assert (record["id"], record["tags"], record["last_online"]) == ("7", ["elf", "Mozi"], None)
+    assert record["date_added"] and record["urlhaus_reference"] == "https://urlhaus.abuse.ch/url/7/"
+
+
+def test_the_export_is_stored_while_it_downloads(conn, abuse, tmp_path):
+    rows = [r.encode() for r in urlhaus_rows(count=4500)]
+    seen = []
+
+    def answer(handler):
+        handler.send_response(200)
+        handler.end_headers()
+        handler.wfile.write(URLHAUS_HEADER.encode() + b"".join(rows[:3000]))
+        reader = sqlite3.connect(tmp_path / "t.db")
+        deadline = time.monotonic() + 5
+        while not (stored := _count(reader)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        reader.close()
+        seen.append(stored)
+        handler.wfile.write(b"".join(rows[3000:]))
+
+    abuse["answer"] = answer
+    assert _poll(conn)["status"] == "ok"
+    assert seen == [poller.URLHAUS_BATCH] and _count(conn) == 4500
+
+
+def test_a_few_malformed_rows_are_reported_and_cost_nothing_else(conn, abuse):
+    rows = urlhaus_rows(count=400)
+    bad = ['"1","2026-12-01 00:00:00"\r\n', rows[0].replace('"0"', '"x"', 1), rows[1].replace("h1", "\xff")]
+    abuse["answer"] = _send((URLHAUS_HEADER + "".join(bad + rows)).encode("latin-1"))
+    row = _poll(conn)
+    assert (row["status"], row["records_added"]) == ("partial", 400)
+    assert "3 malformed" in row["error_message"] and row["last_success"]
+
+
+# --- Not a whole export ---------------------------------------------------
+
+WHOLE = urlhaus_export()
+NOT_WHOLE = {
+    "cut short": _send(WHOLE[:-500], declared=len(WHOLE)),
+    "cut in a row, length not given": _send(WHOLE[:-30], declared=0),
+    "connection dropped": _drop,
+    "empty": _send(b""),
+    "no rows": _send(URLHAUS_HEADER.encode()),
+    "a web page": _send(b"<html>maintenance</html>\n"),
+    "other columns": _send(WHOLE.replace(b"dateadded", b"renamed")),
+    "many unreadable rows": _send(WHOLE + b'"half a row\r\n' * 5),
+    "old": _send(urlhaus_export(newest_days=2)),
+    "only the last day": _send(urlhaus_export(oldest_days=1)),
+    "refused": _send(b"", 403),
+    "redirected": _redirect,
+}
+
+
+@pytest.mark.parametrize("answer", NOT_WHOLE.values(), ids=NOT_WHOLE)
+def test_a_broken_export_is_not_a_sync_and_removes_nothing(conn, abuse, answer):
+    abuse["answer"] = _send(WHOLE)
+    assert _poll(conn)["status"] == "ok"
+    before = _ago(3)
+    conn.execute("UPDATE feed_sync SET last_success = ?", (before,))
+    abuse["answer"] = answer
+    row = _poll(conn)
+    assert row["status"] == "error" and row["error_message"]
+    assert (row["last_success"], row["last_gap"]) == (before, None)
+    assert _count(conn) == 61
+    # The next whole export makes up for it.
+    abuse["answer"] = _send(WHOLE)
+    row = _poll(conn)
+    assert (row["status"], row["last_gap"]) == ("ok", None)
+
+
+@pytest.mark.parametrize("name,limit", [("EXPORT_MAX_BYTES", 5000), ("EXPORT_MAX_LINE", 50)])
+def test_an_export_that_is_too_large_is_dropped(conn, abuse, monkeypatch, name, limit):
+    monkeypatch.setattr(abusech, name, limit)
+    abuse["answer"] = _send(URLHAUS_HEADER.encode() + b"x" * 6000)
+    assert "larger" in _poll(conn)["error_message"]
+
+
+def test_a_download_that_takes_too_long_is_dropped(conn, abuse, monkeypatch):
+    monkeypatch.setattr(poller, "URLHAUS_TIMEOUT", 0.3)
+
+    def drip(handler):
+        handler.send_response(200)
+        handler.end_headers()
+        for _ in range(40):  # Never idle long enough for a read timeout.
+            handler.wfile.write(b"#\n")
+            time.sleep(0.05)
+
+    abuse["answer"] = drip
+    row = _poll(conn)
+    assert (row["status"], row["error_message"]) == ("error", "TimeoutError")
+
+
+def test_without_a_key_nothing_is_sent(conn, abuse, monkeypatch):
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", "")
+    assert _poll(conn)["error_message"] == "ABUSECH_API_KEY is not set"
+    assert abuse["paths"] == []
+
+
+# --- How often ------------------------------------------------------------
+
+
+def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
+    monkeypatch.undo()
+    assert poller.URLHAUS_MIN_INTERVAL == timedelta(minutes=5)
+    calls = []
+
+    async def killed(self):
+        calls.append(1)
+        raise KeyboardInterrupt
+        yield
+
+    monkeypatch.setattr(abusech.URLhausClient, "stream_recent", killed)
+    for _ in range(2):  # The first read kills the process. The restart must wait.
+        try:
+            asyncio.run(poller.poll_urlhaus(conn))
+        except KeyboardInterrupt:
+            pass
+    assert len(calls) == 1
+    conn.execute("UPDATE feed_sync SET last_sync = ?", (_ago(1 / 24),))
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(poller.poll_urlhaus(conn))
+
+
+def test_an_upgrade_forgets_the_gap_that_the_export_fills(conn, abuse):
+    db.update_feed_sync(conn, "urlhaus", 1, gap=True)
+    conn.execute("PRAGMA user_version = 3")
+
+    def state():
+        feeds = {f["source"]: f for f in db.get_feed_status(conn)}
+        return coverage(["urlhaus"], feeds, datetime.now(timezone.utc))[0]["state"]
+
+    assert state() == "partial"
+    db.migrate_cached_rows(conn)
+    assert state() == "never_synced"
+    abuse["answer"] = _send(urlhaus_export(oldest_days=1))  # Does not fill it.
+    _poll(conn)
+    assert state() == "failed"
+    abuse["answer"] = _send(WHOLE)
+    _poll(conn)
+    assert state() == "current"
+    db.update_feed_sync(conn, "urlhaus", 1, gap=True)
+    db.migrate_cached_rows(conn)  # Only once.
+    assert state() == "partial"
+
+
+# --- The key --------------------------------------------------------------
+
+ANSWERS = {
+    "whole": _send(WHOLE),
+    "redirected": _redirect,
+    "refused": _send(b"", 403),
+    "server error": _send(b"", 500),
+    "cut short": _send(WHOLE[:-500], declared=len(WHOLE)),
+    "connection dropped": _drop,
+    "page that repeats the address": _echo,
+}
+
+
+@pytest.mark.parametrize("answer", ANSWERS.values(), ids=ANSWERS)
+async def test_the_key_is_not_in_the_cache_or_in_an_answer(abuse, tmp_path, monkeypatch, answer):
+    path = str(tmp_path / "s.db")
+    conn = db.init_db(path)
+    db.migrate_cached_rows(conn)
+    abuse["answer"] = answer
+    await poller.poll_urlhaus(conn)
+    assert len(abuse["paths"]) == 1 and KEY in abuse["paths"][0]  # It was sent, once: no redirect followed.
+    assert KEY not in "\n".join(conn.iterdump())
+    monkeypatch.setattr(server, "DB_PATH", path)
+    status = await getattr(server.get_feed_status, "fn", server.get_feed_status)()
+    found = await getattr(server.lookup_ioc, "fn", server.lookup_ioc)("http://h7.example/a,b")
+    assert "urlhaus" in status and KEY not in status + found
+    if answer is ANSWERS["whole"]:
+        evidence_id = json.loads(found)["observations"][0]["evidence_id"]
+        record = await getattr(server.get_evidence, "fn", server.get_evidence)(evidence_id)
+        assert "malware_download" in record and KEY not in record
+    conn.close()
+
+
+@pytest.mark.parametrize("answer", [a for n, a in ANSWERS.items() if n != "whole"], ids=[n for n in ANSWERS if n != "whole"])
+def test_the_key_is_not_in_an_exception(abuse, answer):
+    abuse["answer"] = answer
+
+    async def read():
+        client = abusech.URLhausClient(KEY)
+        try:
+            async for _ in client.stream_recent():
+                pass
+        finally:
+            await client.close()
+
+    with pytest.raises(abusech.FeedError) as caught:
+        asyncio.run(read())
+    exc = caught.value
+    assert KEY not in "".join(traceback.format_exception(exc))
+    # A logger that ignores "from None" would still walk this chain.
+    assert exc.__cause__ is None and exc.__context__ is None
+
+
+@pytest.mark.parametrize("answer", ANSWERS.values(), ids=ANSWERS)
+def test_the_key_is_not_in_the_poller_output(abuse, tmp_path, answer):
+    """In a process of its own, with the log setup that the container has."""
+    abuse["answer"] = answer
+    script = (
+        "import asyncio, sys\n"
+        "from mcp_threatintel import db, poller\n"
+        "from mcp_threatintel.clients import abusech\n"
+        "init = abusech.URLhausClient.__init__\n"
+        "def local(self, *a, **k):\n"
+        "    init(self, *a, **k)\n"
+        "    self.base_url = sys.argv[2]\n"
+        "abusech.URLhausClient.__init__ = local\n"
+        "asyncio.run(poller.poll_urlhaus(db.init_db(sys.argv[1])))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "p.db"), abuse["url"]],
+        env={**os.environ, "PYTHONPATH": str(SRC), "ABUSECH_API_KEY": KEY},
+        capture_output=True, text=True, timeout=60,
+    )
+    output = done.stdout + done.stderr
+    assert done.returncode == 0 and "urlhaus" in output
+    assert KEY in abuse["paths"][0] and KEY not in output

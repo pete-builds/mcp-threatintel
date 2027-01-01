@@ -4,6 +4,30 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
+## Unreleased
+
+### Fixed
+
+- URLhaus is read from its 30-day export, not from its latest 1,000 records, so
+  no URL is missed between polls or in an outage of up to 29 days. An export
+  that is cut short, out of date or unreadable is a failed sync: cached records
+  stay, and the next whole export makes up for it.
+
+### Changed
+
+- Each hourly poll downloads the whole URLhaus export: about 58 MB in December
+  2026, or 1.4 GB a day. abuse.ch allows one download every 5 minutes, and the
+  poller never goes above that, restarts included.
+- The URLhaus records that `get_evidence` returns no longer have `host`,
+  `blacklists` and `larted`. The export does not contain them.
+- The first poll after this upgrade reads URLhaus from the start, so the feed is
+  not `current` for a minute or two. An earlier `partial` state is then cleared.
+
+### Security
+
+- The export's URL contains the abuse.ch key. The key stays out of logs, error
+  text, cached records and tool answers, and redirects are not followed.
+
 ## 0.5.0 (2026-12-24)
 
 Upgrade both containers together: `docker compose pull && docker compose up -d`.
