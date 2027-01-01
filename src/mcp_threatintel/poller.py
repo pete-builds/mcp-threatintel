@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, get_unreadable, set_unreadable, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, get_last_read, set_last_read, clear_pulse_indicators, prune_vulnerabilities
 from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
 
 load_dotenv()
@@ -136,18 +136,21 @@ async def poll_urlhaus(conn):
         last = parse_time(get_last_success(conn, "urlhaus"))
         gap = bool(last and oldest > last)
         # A row damaged on the way can be whole in the next export, so until then
-        # the covered time does not move. One that comes back the same is how
-        # abuse.ch publishes it, and there is nothing more to wait for.
-        new = unreadable - get_unreadable(conn, "urlhaus")
+        # the covered time moves only to the read before this one. That read's
+        # rows are settled: whole by now, the same again, which is how abuse.ch
+        # publishes them, or gone, which is a gap.
+        previous, known = get_last_read(conn, "urlhaus")
+        new = unreadable - known
+        covered = previous if new else now.isoformat()
         notes = [GAP] if gap else []
         if unreadable:
             notes.append(f"Skipped {skipped} unreadable rows, {len(new)} of them new")
             logger.warning("urlhaus: %s", notes[-1])
         update_feed_sync(
             conn, "urlhaus", added, status="partial" if gap or new else "ok",
-            error="; ".join(notes) or None, started=now.isoformat(), complete=not new, gap=gap,
+            error="; ".join(notes) or None, started=covered, complete=bool(covered), gap=gap,
         )
-        set_unreadable(conn, "urlhaus", unreadable)
+        set_last_read(conn, "urlhaus", now.isoformat(), unreadable)
         logger.info("urlhaus: upserted %d IOCs", added)
     except Exception as e:
         reason = str(e) or type(e).__name__  # A timeout has no text.

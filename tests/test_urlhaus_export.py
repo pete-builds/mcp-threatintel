@@ -159,26 +159,66 @@ def _bad(n, status="online"):
     return urlhaus_row(n, "http://bad.example/", 10).replace("online", status).replace('"someone"', '"some"one"')
 
 
-def test_a_damaged_row_keeps_the_gap_until_an_export_covers_it(conn, abuse):
+def _poll_at(conn, abuse, monkeypatch, days_ago, extra="", count=120):
+    """Poll as if it were ``days_ago``, with the export of that time."""
+
+    class Then(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - timedelta(days=days_ago)
+
+    monkeypatch.setattr(poller, "datetime", Then)
+    abuse["answer"] = _send(urlhaus_export(extra, count=count, newest_days=days_ago, oldest_days=days_ago + 30))
+    return _poll(conn)
+
+
+def test_a_damaged_row_that_the_next_export_has_whole_leaves_no_gap(conn, abuse):
     abuse["answer"] = _send(urlhaus_export(count=400))
-    _poll(conn)
-    before = _ago(20)
-    conn.execute("UPDATE feed_sync SET last_success = ?", (before,))
+    before = _poll(conn)["last_success"]
     abuse["answer"] = _send(urlhaus_export(_bad(900), count=400))
     row = _poll(conn)
     assert (row["status"], row["last_success"]) == ("partial", before)
-    # The next export has it whole.
     abuse["answer"] = _send(urlhaus_export(urlhaus_row(900, "http://bad.example/", 10), count=400))
     row = _poll(conn)
     assert (row["status"], row["last_gap"]) == ("ok", None) and row["last_success"] > before
-    # Or the poller was down until the row had left the export.
-    conn.execute("UPDATE feed_sync SET last_success = ?", (before,))
-    abuse["answer"] = _send(urlhaus_export(_bad(901), count=400))
-    _poll(conn)
-    conn.execute("UPDATE feed_sync SET last_success = ?", (_ago(31),))  # 11 days later.
-    abuse["answer"] = _send(urlhaus_export(count=400))
-    row = _poll(conn)
+
+
+@pytest.mark.parametrize("extra", ["", _bad(902)])  # The read that finds the gap can be damaged too.
+def test_a_damaged_row_that_left_the_export_unread_is_a_gap(conn, abuse, monkeypatch, extra):
+    _poll_at(conn, abuse, monkeypatch, 31)
+    assert _poll_at(conn, abuse, monkeypatch, 29.5, _bad(901))["last_gap"] is None
+    row = _poll_at(conn, abuse, monkeypatch, 0, extra)  # The poller was down until now.
     assert row["status"] == "partial" and row["last_gap"]
+
+
+def test_a_new_unreadable_row_every_hour_is_not_a_gap(conn, abuse, monkeypatch):
+    hours = 24 * 30 + 5
+    for hour in range(hours, -1, -1):
+        row = _poll_at(conn, abuse, monkeypatch, hour / 24, _bad(1000 + hour))
+        assert (row["status"], row["last_gap"]) == ("partial", None), hour
+    assert row["last_success"] > _ago(1.5 / 24)
+
+
+@pytest.mark.parametrize("days,status", [(24, "error"), (25, "ok")])
+def test_an_export_needs_25_days(conn, abuse, days, status):
+    abuse["answer"] = _send(urlhaus_export(count=days, oldest_days=days - 1))
+    assert _poll(conn)["status"] == status
+
+
+def test_a_cache_from_0_5_0_gets_the_new_columns(tmp_path, abuse):
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.execute(
+        "CREATE TABLE feed_sync (source TEXT PRIMARY KEY, last_sync TEXT NOT NULL, records_added INTEGER,"
+        " records_total INTEGER, status TEXT, error_message TEXT, last_success TEXT, resume_page INTEGER,"
+        " window_start TEXT, last_gap TEXT)"
+    )
+    old.close()
+    conn = db.init_db(path)
+    abuse["answer"] = _send(WHOLE)
+    row = _poll(conn)
+    assert row["status"] == "ok" and row["last_request"] and row["unreadable"]
+    conn.close()
 
 
 def test_equal_broken_rows_are_all_counted(conn, abuse):
@@ -223,6 +263,38 @@ def test_the_newer_of_two_rows_for_one_url_stays_whole(conn, abuse, newest_first
     assert row["first_seen"] == row["last_seen"] > _ago(1)
     assert row["evidence_id"] == make_evidence_id("urlhaus", "http://evil.example/x", "902")
     assert "http://evil.example/x" in {r["indicator"] for r in db.get_recent_iocs(conn, hours=24)}
+
+
+def test_a_status_change_with_the_same_date_is_stored(conn, abuse):
+    online = urlhaus_row(902, "http://evil.example/x", 1)
+    for row, status in ((online, "online"), (online.replace("online", "offline"), "offline")):
+        abuse["answer"] = _send(urlhaus_export(row))
+        _poll(conn)
+        assert json.loads(_evil(conn)["raw_json"])["url_status"] == status
+
+
+def _store(conn, source, first, last):
+    db.upsert_ioc(
+        conn, indicator="evil.example", type="domain", source=source, first_seen=first, last_seen=last, tags=None,
+        confidence=None, malware_family=None, threat_type=None, raw_json=json.dumps({"seen": last}),
+    )
+    return dict(conn.execute("SELECT * FROM iocs").fetchone())
+
+
+OTHERS = pytest.mark.parametrize("source", ["threatfox", "malwarebazaar", "feodo"])
+
+
+@OTHERS
+def test_another_feed_can_correct_a_date_back(conn, source):
+    _store(conn, source, "2026-12-01", "2026-12-20")
+    row = _store(conn, source, "2026-12-01", "2026-12-10")
+    assert row["last_seen"].startswith("2026-12-10") and "2026-12-10" in row["raw_json"]
+
+
+@OTHERS
+def test_another_feed_keeps_its_first_seen(conn, source):
+    _store(conn, source, "2026-12-01", "2026-12-10")
+    assert _store(conn, source, "2026-12-05", "2026-12-20")["first_seen"].startswith("2026-12-01")
 
 
 def test_an_old_export_moves_no_row_back(conn, abuse):

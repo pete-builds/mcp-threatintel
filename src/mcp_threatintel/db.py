@@ -413,14 +413,17 @@ def claim_download(conn: sqlite3.Connection, source: str, wait: timedelta) -> bo
     return claimed == 1
 
 
-def get_unreadable(conn: sqlite3.Connection, source: str) -> set[str]:
-    """The rows that the last whole read of this feed could not understand."""
+def get_last_read(conn: sqlite3.Connection, source: str) -> tuple[str | None, set[str]]:
+    """When the last whole read of this feed began, and the rows it could not understand."""
     row = conn.execute("SELECT unreadable FROM feed_sync WHERE source = ?", (source,)).fetchone()
-    return set(json.loads((row["unreadable"] if row else None) or "[]"))
+    started, rows = json.loads((row["unreadable"] if row else None) or "[null, []]")
+    return started, set(rows)
 
 
-def set_unreadable(conn: sqlite3.Connection, source: str, rows: set[str]) -> None:
-    conn.execute("UPDATE feed_sync SET unreadable = ? WHERE source = ?", (json.dumps(sorted(rows)), source))
+def set_last_read(conn: sqlite3.Connection, source: str, started: str, rows: set[str]) -> None:
+    conn.execute(
+        "UPDATE feed_sync SET unreadable = ? WHERE source = ?", (json.dumps([started, sorted(rows)]), source)
+    )
     conn.commit()
 
 
