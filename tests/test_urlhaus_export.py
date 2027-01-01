@@ -17,12 +17,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import URLHAUS_HEADER, urlhaus_export, urlhaus_rows
+from conftest import URLHAUS_HEADER, urlhaus_export, urlhaus_row, urlhaus_rows
 
 from mcp_threatintel import db, poller, server
 from mcp_threatintel.clients import abusech
 from mcp_threatintel.clients.base import BaseClient
-from mcp_threatintel.evidence import coverage
+from mcp_threatintel.evidence import coverage, make_evidence_id
 
 KEY = "canary-key-5f1d"
 SRC = Path(__file__).resolve().parent.parent / "src"
@@ -152,7 +152,95 @@ def test_a_few_malformed_rows_are_reported_and_cost_nothing_else(conn, abuse):
     abuse["answer"] = _send((URLHAUS_HEADER + "".join(bad + rows)).encode("latin-1"))
     row = _poll(conn)
     assert (row["status"], row["records_added"]) == ("partial", 400)
-    assert "3 malformed" in row["error_message"] and row["last_success"]
+    assert "Skipped 3" in row["error_message"]
+
+
+def _bad(n, status="online"):
+    return urlhaus_row(n, "http://bad.example/", 10).replace("online", status).replace('"someone"', '"some"one"')
+
+
+def test_a_damaged_row_keeps_the_gap_until_an_export_covers_it(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(count=400))
+    _poll(conn)
+    before = _ago(20)
+    conn.execute("UPDATE feed_sync SET last_success = ?", (before,))
+    abuse["answer"] = _send(urlhaus_export(_bad(900), count=400))
+    row = _poll(conn)
+    assert (row["status"], row["last_success"]) == ("partial", before)
+    # The next export has it whole.
+    abuse["answer"] = _send(urlhaus_export(urlhaus_row(900, "http://bad.example/", 10), count=400))
+    row = _poll(conn)
+    assert (row["status"], row["last_gap"]) == ("ok", None) and row["last_success"] > before
+    # Or the poller was down until the row had left the export.
+    conn.execute("UPDATE feed_sync SET last_success = ?", (before,))
+    abuse["answer"] = _send(urlhaus_export(_bad(901), count=400))
+    _poll(conn)
+    conn.execute("UPDATE feed_sync SET last_success = ?", (_ago(31),))  # 11 days later.
+    abuse["answer"] = _send(urlhaus_export(count=400))
+    row = _poll(conn)
+    assert row["status"] == "partial" and row["last_gap"]
+
+
+def test_equal_broken_rows_are_all_counted(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(count=400) + b'"half a row\r\n' * 5)
+    row = _poll(conn)
+    assert (row["status"], row["error_message"][:8]) == ("error", "5 of 405")
+
+
+def test_a_row_that_is_always_unreadable_does_not_hold_the_feed(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(_bad(900), count=400))
+    assert _poll(conn)["status"] == "partial"
+    abuse["answer"] = _send(urlhaus_export(_bad(900, "offline"), count=400))  # The same row, another state.
+    row = _poll(conn)
+    assert (row["status"], row["last_gap"]) == ("ok", None) and row["last_success"]
+    assert "Skipped 1 unreadable rows, 0 of them new" in row["error_message"]
+    # A new one counts again.
+    abuse["answer"] = _send(urlhaus_export(_bad(900) + _bad(901), count=400))
+    assert _poll(conn)["status"] == "partial"
+
+
+def test_a_whole_export_need_not_hold_exactly_30_days(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(oldest_days=28.9))
+    row = _poll(conn)
+    assert (row["status"], row["last_gap"]) == ("ok", None)
+
+
+# --- One URL, two dates ---------------------------------------------------
+
+
+def _evil(conn):
+    return dict(conn.execute("SELECT * FROM iocs WHERE indicator = 'http://evil.example/x'").fetchone())
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_the_newer_of_two_rows_for_one_url_stays_whole(conn, abuse, newest_first):
+    new = urlhaus_row(902, "http://EVIL.example/x", 0.1).replace("elf,Mozi", "new")
+    old = urlhaus_row(901, "http://evil.example/x", 9)
+    abuse["answer"] = _send(urlhaus_export(new + old if newest_first else old + new))
+    assert _poll(conn)["status"] == "ok"
+    row = _evil(conn)
+    assert (row["tags"], json.loads(row["raw_json"])["id"]) == ("new", "902")
+    assert row["first_seen"] == row["last_seen"] > _ago(1)
+    assert row["evidence_id"] == make_evidence_id("urlhaus", "http://evil.example/x", "902")
+    assert "http://evil.example/x" in {r["indicator"] for r in db.get_recent_iocs(conn, hours=24)}
+
+
+def test_an_old_export_moves_no_row_back(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(urlhaus_row(902, "http://evil.example/x", 0.1)))
+    _poll(conn)
+    before = _evil(conn)
+    abuse["answer"] = _send(urlhaus_export(urlhaus_row(901, "http://evil.example/x", 9), newest_days=2))
+    assert _poll(conn)["status"] == "error"
+    assert _evil(conn) == before
+
+
+def test_a_date_in_the_future_does_not_win(conn, abuse):
+    real, strange = (urlhaus_row(n, "http://evil.example/x", age) for n, age in ((902, 1), (901, -400)))
+    for rows in (real + strange, strange + real):
+        conn.execute("DELETE FROM iocs")
+        abuse["answer"] = _send(urlhaus_export(rows))
+        _poll(conn)
+        assert json.loads(_evil(conn)["raw_json"])["id"] == "902"
 
 
 # --- Not a whole export ---------------------------------------------------
@@ -169,6 +257,9 @@ NOT_WHOLE = {
     "many unreadable rows": _send(WHOLE + b'"half a row\r\n' * 5),
     "old": _send(urlhaus_export(newest_days=2)),
     "only the last day": _send(urlhaus_export(oldest_days=1)),
+    "only the last two hours": _send(urlhaus_export(oldest_days=2 / 24)),
+    "cut, with one strange old row": _send(urlhaus_export(urlhaus_row(900, "http://h0.example/a,b", 29), oldest_days=1)),
+    "old, with one row from the future": _send(urlhaus_export(urlhaus_row(900, "http://h0.example/a,b", -400), newest_days=2)),
     "refused": _send(b"", 403),
     "redirected": _redirect,
 }
@@ -178,7 +269,7 @@ NOT_WHOLE = {
 def test_a_broken_export_is_not_a_sync_and_removes_nothing(conn, abuse, answer):
     abuse["answer"] = _send(WHOLE)
     assert _poll(conn)["status"] == "ok"
-    before = _ago(3)
+    before = _ago(1 / 24)
     conn.execute("UPDATE feed_sync SET last_success = ?", (before,))
     abuse["answer"] = answer
     row = _poll(conn)
@@ -196,6 +287,23 @@ def test_an_export_that_is_too_large_is_dropped(conn, abuse, monkeypatch, name, 
     monkeypatch.setattr(abusech, name, limit)
     abuse["answer"] = _send(URLHAUS_HEADER.encode() + b"x" * 6000)
     assert "larger" in _poll(conn)["error_message"]
+
+
+def test_a_finished_line_that_is_too_long_is_dropped(conn, abuse):
+    long = urlhaus_row(900, "http://evil.example/" + "x" * 80_000, 1)
+    abuse["answer"] = _send(urlhaus_export(long))
+    row = _poll(conn)
+    assert row["status"] == "error" and "larger" in row["error_message"]
+
+
+async def test_a_long_line_inside_one_chunk_is_dropped():
+    class Reply:
+        async def aiter_bytes(self):
+            yield urlhaus_export(urlhaus_row(900, "http://evil.example/" + "x" * 80_000, 1))
+
+    with pytest.raises(abusech.FeedError, match="larger"):
+        async for _ in abusech._read_export(Reply()):
+            pass
 
 
 def test_a_download_that_takes_too_long_is_dropped(conn, abuse, monkeypatch):
@@ -224,6 +332,7 @@ def test_without_a_key_nothing_is_sent(conn, abuse, monkeypatch):
 
 def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
     monkeypatch.undo()
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
     assert poller.URLHAUS_MIN_INTERVAL == timedelta(minutes=5)
     calls = []
 
@@ -239,9 +348,61 @@ def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
         except KeyboardInterrupt:
             pass
     assert len(calls) == 1
-    conn.execute("UPDATE feed_sync SET last_sync = ?", (_ago(1 / 24),))
+    conn.execute("UPDATE feed_sync SET last_request = ?", (_ago(1 / 24),))
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(poller.poll_urlhaus(conn))
+
+
+def test_two_pollers_make_one_download(tmp_path, abuse, monkeypatch):
+    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(minutes=5))
+    abuse["answer"] = _send(WHOLE)
+    for n in range(10):  # A race, so more than once.
+        path = str(tmp_path / f"race{n}.db")
+        db.init_db(path).close()
+        abuse["paths"].clear()
+        start = threading.Barrier(2)
+
+        def run():
+            own = db.init_db(path)
+            start.wait()
+            asyncio.run(poller.poll_urlhaus(own))
+            own.close()
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(abuse["paths"]) == 1
+
+
+def test_a_claim_made_just_after_this_poller_read_the_clock_counts(conn):
+    wait = timedelta(minutes=5)
+    assert db.claim_download(conn, "urlhaus", wait)
+    for ahead, allowed in ((_ago(-1 / 86400), False), (_ago(-1), True)):  # A second. Then a clock set back a day.
+        conn.execute("UPDATE feed_sync SET last_request = ?", (ahead,))
+        assert db.claim_download(conn, "urlhaus", wait) is allowed
+
+
+def test_a_missing_key_does_not_start_the_wait(conn, abuse, monkeypatch):
+    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(minutes=5))
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", "")
+    assert _poll(conn)["status"] == "error"
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
+    abuse["answer"] = _send(WHOLE)
+    assert _poll(conn)["status"] == "ok"
+
+
+def test_a_locked_cache_does_not_stop_the_other_feeds(conn, abuse, tmp_path, caplog):
+    conn.execute("PRAGMA busy_timeout = 20")
+    other = sqlite3.connect(tmp_path / "t.db")
+    other.execute("BEGIN IMMEDIATE")
+    asyncio.run(poller.poll_urlhaus(conn))  # Does not raise.
+    assert "database is locked" in caplog.text and abuse["paths"] == []
+    other.rollback()
+    other.close()
+    abuse["answer"] = _send(WHOLE)
+    assert _poll(conn)["status"] == "ok"
 
 
 def test_an_upgrade_forgets_the_gap_that_the_export_fills(conn, abuse):

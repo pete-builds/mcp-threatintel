@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, get_feed_status, mark_attempt, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, get_unreadable, set_unreadable, clear_pulse_indicators, prune_vulnerabilities
 from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
 
 load_dotenv()
@@ -41,8 +41,11 @@ for _name in ("httpx", "httpcore"):
 DB_PATH = os.getenv("DB_PATH", "/data/threatintel.db")
 ABUSECH_API_KEY = os.getenv("ABUSECH_API_KEY", "")
 
-#: The URLhaus export holds 30 days. The first of them can be incomplete.
-URLHAUS_REACH = timedelta(days=29)
+#: The URLhaus export holds about 30 days, and every day has thousands of URLs.
+#: With fewer days than this in it, it is cut. Well below 30, because abuse.ch
+#: does not promise an exact span.
+URLHAUS_MIN_DAYS = 25
+URLHAUS_MAX_AGE = timedelta(days=31)
 #: abuse.ch asks for no more than one download every 5 minutes. The hourly loop
 #: is far below that, but a container that keeps restarting is not.
 URLHAUS_MIN_INTERVAL = timedelta(minutes=5)
@@ -68,14 +71,14 @@ def _window_missed_some(conn, source: str, iocs: list[dict], limit: int) -> bool
     return bool(last and dates and len(records) >= limit and min(dates) > last)
 
 
-def _record_sync(conn, source: str, added: int, started: str, gap: bool, skipped: int = 0) -> None:
-    notes = ["The feed published records that one read cannot return, so some were missed"] if gap else []
-    if skipped:
-        notes.append(f"Skipped {skipped} malformed records")
-    note = "; ".join(notes) or None
-    if note:
+GAP = "The feed published records that one read cannot return, so some were missed"
+
+
+def _record_sync(conn, source: str, added: int, started: str, gap: bool) -> None:
+    note = GAP if gap else None
+    if gap:
         logger.warning("%s: %s", source, note)
-    update_feed_sync(conn, source, added, status="partial" if note else "ok", error=note, started=started, gap=gap)
+    update_feed_sync(conn, source, added, status="partial" if gap else "ok", error=note, started=started, gap=gap)
 
 
 def _store_iocs(conn, iocs: list[dict]) -> int:
@@ -85,17 +88,6 @@ def _store_iocs(conn, iocs: list[dict]) -> int:
     return len(iocs)
 
 
-def _export_gap(conn, oldest: datetime | None, newest: datetime | None, now: datetime) -> bool:
-    """Whether URLs left the export before this read. Raises if it is not the whole export."""
-    if not oldest or now - newest > SYNC_MAX_AGE:
-        raise ValueError("URLhaus export has no URL from the last 24 hours")
-    last = parse_time(get_last_success(conn, "urlhaus"))
-    short = now - oldest < URLHAUS_REACH
-    if short and (not last or oldest > last):
-        raise ValueError("URLhaus export does not reach back to the last sync")
-    return bool(last and oldest > last)
-
-
 async def poll_urlhaus(conn):
     """Poll URLhaus for every URL added in the last 30 days.
 
@@ -103,26 +95,31 @@ async def poll_urlhaus(conn):
     brought. Only a whole export counts as a sync.
     """
     now = datetime.now(timezone.utc)
-    feeds = {feed["source"]: feed for feed in get_feed_status(conn)}
-    tried = parse_time(feeds.get("urlhaus", {}).get("last_sync"))
-    if tried and timedelta(0) <= now - tried < URLHAUS_MIN_INTERVAL:
-        logger.info("urlhaus: read less than 5 minutes ago, skipping")
-        return
-    mark_attempt(conn, "urlhaus")
-
     added = skipped = 0
+    unreadable = set()
+    days = set()
     oldest = newest = None
     batch = []
-    client = URLhausClient(api_key=ABUSECH_API_KEY)
+    client = None
     try:
+        if not ABUSECH_API_KEY:
+            raise ValueError("ABUSECH_API_KEY is not set")
+        if not claim_download(conn, "urlhaus", URLHAUS_MIN_INTERVAL):
+            logger.info("urlhaus: read less than 5 minutes ago, skipping")
+            return
+        client = URLhausClient(api_key=ABUSECH_API_KEY)
         async with asyncio.timeout(URLHAUS_TIMEOUT):
             async for ioc in client.stream_recent():
-                if ioc is None:
+                if isinstance(ioc, str):
                     skipped += 1
+                    unreadable.add(ioc)
                     continue
                 when = parse_time(ioc["first_seen"])
-                oldest = min(oldest or when, when)
-                newest = max(newest or when, when)
+                # A strange date, past or future, says nothing about this file.
+                if now - URLHAUS_MAX_AGE <= when <= now + timedelta(days=1):
+                    days.add(when.date())
+                    oldest = min(oldest or when, when)
+                    newest = max(newest or when, when)
                 batch.append(ioc)
                 if len(batch) >= URLHAUS_BATCH:
                     added += _store_iocs(conn, batch)
@@ -130,15 +127,38 @@ async def poll_urlhaus(conn):
         added += _store_iocs(conn, batch)
         if skipped * 100 > added:
             raise ValueError(f"{skipped} of {added + skipped} rows in the URLhaus export could not be read")
-        gap = _export_gap(conn, oldest, newest, now)
-        _record_sync(conn, "urlhaus", added, now.isoformat(), gap, skipped)
+        # Days and not the oldest date: one strange row must not make a cut file look whole.
+        if len(days) < URLHAUS_MIN_DAYS:
+            raise ValueError(f"URLhaus export is cut short: it covers {len(days)} days, not about 30")
+        if now - newest > SYNC_MAX_AGE:
+            raise ValueError("URLhaus export has no URL from the last 24 hours")
+
+        last = parse_time(get_last_success(conn, "urlhaus"))
+        gap = bool(last and oldest > last)
+        # A row damaged on the way can be whole in the next export, so until then
+        # the covered time does not move. One that comes back the same is how
+        # abuse.ch publishes it, and there is nothing more to wait for.
+        new = unreadable - get_unreadable(conn, "urlhaus")
+        notes = [GAP] if gap else []
+        if unreadable:
+            notes.append(f"Skipped {skipped} unreadable rows, {len(new)} of them new")
+            logger.warning("urlhaus: %s", notes[-1])
+        update_feed_sync(
+            conn, "urlhaus", added, status="partial" if gap or new else "ok",
+            error="; ".join(notes) or None, started=now.isoformat(), complete=not new, gap=gap,
+        )
+        set_unreadable(conn, "urlhaus", unreadable)
         logger.info("urlhaus: upserted %d IOCs", added)
     except Exception as e:
         reason = str(e) or type(e).__name__  # A timeout has no text.
         logger.error("urlhaus poll failed: %s", reason)
-        update_feed_sync(conn, "urlhaus", added, status="error", error=reason)
+        try:
+            update_feed_sync(conn, "urlhaus", added, status="error", error=reason)
+        except sqlite3.OperationalError as locked:  # The other feeds still get their turn.
+            logger.error("urlhaus: could not record the failure: %s", locked)
     finally:
-        await client.close()
+        if client:
+            await client.close()
 
 
 async def poll_malwarebazaar(conn):

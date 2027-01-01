@@ -35,7 +35,7 @@ def init_db(path: str) -> sqlite3.Connection:
     # Adding a column does not read the rows. Filling it does: the poller's job.
     _add_columns(conn, "iocs", "evidence_id TEXT", "retrieved_at TEXT")
     _add_columns(conn, "pulses", "retrieved_at TEXT")
-    _add_columns(conn, "feed_sync", "last_gap TEXT")
+    _add_columns(conn, "feed_sync", "last_gap TEXT", "last_request TEXT", "unreadable TEXT")
     _add_columns(conn, "pulse_indicators", "evidence_id TEXT")
     conn.commit()
     return conn
@@ -211,7 +211,9 @@ CREATE TABLE IF NOT EXISTS feed_sync (
     last_success TEXT,
     resume_page INTEGER,
     window_start TEXT,
-    last_gap TEXT
+    last_gap TEXT,
+    last_request TEXT,
+    unreadable TEXT
 );
 """
 
@@ -227,6 +229,9 @@ def upsert_ioc(conn: sqlite3.Connection, **kwargs) -> bool:
     like. A missing ``last_seen`` falls back to ``first_seen``: feeds such as
     ThreatFox and MalwareBazaar send ``last_seen: null`` for indicators seen
     once, and a NULL ``last_seen`` would hide the row from every window.
+
+    The URLhaus export can hold one URL twice, and can be an old copy. There the
+    row with the newer date stays, whole. A date more than a day ahead is no date.
     """
     kwargs = dict(kwargs)
     kwargs["indicator"] = normalize_indicator(kwargs["indicator"])
@@ -235,6 +240,7 @@ def upsert_ioc(conn: sqlite3.Connection, **kwargs) -> bool:
     record = feed_record_id(kwargs["source"], parse_record(kwargs.get("raw_json")))
     kwargs["evidence_id"] = make_evidence_id(kwargs["source"], kwargs["indicator"], record)
     kwargs["retrieved_at"] = _now()
+    kwargs["horizon"] = _days_ago(-1)
     conn.execute(
         """INSERT INTO iocs (indicator, type, source, first_seen, last_seen,
            tags, confidence, malware_family, threat_type, raw_json,
@@ -243,6 +249,7 @@ def upsert_ioc(conn: sqlite3.Connection, **kwargs) -> bool:
            :tags, :confidence, :malware_family, :threat_type, :raw_json,
            :evidence_id, :retrieved_at)
            ON CONFLICT(indicator, source) DO UPDATE SET
+             first_seen = CASE source WHEN 'urlhaus' THEN :first_seen ELSE first_seen END,
              last_seen = COALESCE(:last_seen, last_seen),
              tags = COALESCE(:tags, tags),
              confidence = COALESCE(:confidence, confidence),
@@ -251,6 +258,8 @@ def upsert_ioc(conn: sqlite3.Connection, **kwargs) -> bool:
              raw_json = :raw_json,
              evidence_id = :evidence_id,
              retrieved_at = :retrieved_at
+           WHERE source != 'urlhaus' OR last_seen IS NULL OR last_seen > :horizon
+             OR :last_seen BETWEEN last_seen AND :horizon
         """,
         kwargs,
     )
@@ -385,14 +394,33 @@ def get_last_success(conn: sqlite3.Connection, source: str) -> str:
     return (row["last_success"] if row else None) or ""
 
 
-def mark_attempt(conn: sqlite3.Connection, source: str) -> None:
-    """Record that a read begins, so one that kills the process still counts."""
-    conn.execute(
-        "INSERT INTO feed_sync (source, last_sync, status, error_message)"
-        " VALUES (?, ?, 'error', 'The first read has not finished')"
-        " ON CONFLICT(source) DO UPDATE SET last_sync = excluded.last_sync",
-        (source, _now()),
-    )
+def claim_download(conn: sqlite3.Connection, source: str, wait: timedelta) -> bool:
+    """Whether a download may start, which also records that it does.
+
+    One statement, so two pollers cannot both get a yes. Recorded before the
+    download, so one that kills the process still counts.
+    """
+    now = datetime.now(timezone.utc)
+    claimed = conn.execute(
+        "INSERT INTO feed_sync (source, last_sync, last_request, status, error_message)"
+        " VALUES (:source, :now, :now, 'error', 'The first read has not finished')"
+        " ON CONFLICT(source) DO UPDATE SET last_request = :now"
+        # Another poller may have claimed it just after this one read the clock.
+        " WHERE last_request IS NULL OR last_request <= :before OR last_request >= :after",
+        {"source": source, "now": now.isoformat(), "before": (now - wait).isoformat(), "after": (now + wait).isoformat()},
+    ).rowcount
+    conn.commit()
+    return claimed == 1
+
+
+def get_unreadable(conn: sqlite3.Connection, source: str) -> set[str]:
+    """The rows that the last whole read of this feed could not understand."""
+    row = conn.execute("SELECT unreadable FROM feed_sync WHERE source = ?", (source,)).fetchone()
+    return set(json.loads((row["unreadable"] if row else None) or "[]"))
+
+
+def set_unreadable(conn: sqlite3.Connection, source: str, rows: set[str]) -> None:
+    conn.execute("UPDATE feed_sync SET unreadable = ? WHERE source = ?", (json.dumps(sorted(rows)), source))
     conn.commit()
 
 

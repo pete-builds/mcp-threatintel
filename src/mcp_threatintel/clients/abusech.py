@@ -6,8 +6,10 @@ unauthenticated.
 """
 
 import csv
+import hashlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from urllib.parse import quote
 
@@ -59,15 +61,15 @@ class URLhausClient(BaseClient):
         super().__init__("https://urlhaus-api.abuse.ch", rate_limit=1.0)
         self._api_key = api_key
 
-    async def stream_recent(self) -> AsyncIterator[dict | None]:
-        """Every URL added in the last 30 days, one at a time. None is an unreadable row.
+    async def stream_recent(self) -> AsyncIterator[dict | str]:
+        """Every URL added in the last 30 days, one at a time.
+
+        An unreadable row comes as text that names it, the same in every export.
 
         The URL holds the key, and httpx repeats the URL in its errors. So no
         httpx error leaves this method, not even as the cause of another one.
         Redirects are not followed: the key goes to this host only.
         """
-        if not self._api_key:
-            raise FeedError("ABUSECH_API_KEY is not set")
         url = f"{self.base_url}/v2/files/exports/{quote(self._api_key, safe='')}/recent.csv"
         failure = None
         try:
@@ -82,14 +84,14 @@ class URLhausClient(BaseClient):
             raise FeedError(f"URLhaus export: {failure}")
 
 
-async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | None]:
+async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | str]:
     columns: list[str] = []
     size = 0
     tail = b""
     async for chunk in resp.aiter_bytes():
         size += len(chunk)
         *lines, tail = (tail + chunk).split(b"\n")
-        if size > EXPORT_MAX_BYTES or len(tail) > EXPORT_MAX_LINE:
+        if size > EXPORT_MAX_BYTES or max(map(len, (*lines, tail))) > EXPORT_MAX_LINE:
             raise FeedError("URLhaus export is larger than expected")
         for line in lines:
             if line.startswith(b"#") or not columns:
@@ -101,7 +103,7 @@ async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | None]:
                 elif text and not line.startswith(b"#"):
                     raise FeedError("URLhaus export has no column names this code knows")
             elif line.strip():
-                yield _export_row(columns, line)
+                yield _export_row(columns, line) or _row_name(line)
     if not columns:
         raise FeedError("URLhaus export has no column names this code knows")
     if tail.strip() and not tail.startswith(b"#"):
@@ -109,6 +111,12 @@ async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | None]:
         if last is None:
             raise FeedError("URLhaus export ends in the middle of a row")
         yield last
+
+
+def _row_name(line: bytes) -> str:
+    """The row's id if it has one. Its other fields can change between exports."""
+    record = re.match(rb'"?([0-9]{1,20})"?,', line)
+    return record[1].decode() if record else hashlib.sha256(line).hexdigest()[:16]
 
 
 def _export_row(columns: list[str], line: bytes) -> dict | None:
