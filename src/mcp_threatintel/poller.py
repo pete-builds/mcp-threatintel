@@ -99,9 +99,22 @@ def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
     return len(iocs)
 
 
+def _stored_ids(conn, ids: set[str]) -> set[str]:
+    """Which of these URLhaus ids an earlier read, or this one, has stored whole."""
+    if not ids:
+        return set()
+    found = conn.execute(
+        "SELECT id FROM (SELECT CASE WHEN json_valid(raw_json) THEN CAST(json_extract(raw_json, '$.id') AS TEXT) END AS id"
+        f" FROM iocs WHERE source = 'urlhaus') WHERE id IN ({','.join('?' * len(ids))})",
+        sorted(ids),
+    )
+    return {row[0] for row in found}
+
+
 # A whole export answers two questions: does it reach back to the last whole
 # read, and what became of the rows that read held? A row is held when it is
-# unreadable for the first time. It can be damaged on the way, and whole next time.
+# unreadable for the first time and not stored yet. It can be damaged on the way,
+# and whole next time.
 #
 #   This export                                          Status    Gap   last_success
 #   ---------------------------------------------------  --------  ----  --------------------
@@ -120,7 +133,8 @@ def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
 #
 # With several at once, each does its part and "partial" wins. A gap keeps the
 # feed "partial" for 30 days (evidence.coverage), whatever the later reads say.
-# `reach` is the read before the one that held the row, so the row is newer. With
+# Each held row has its own `reach`: the read before the one that held it, so the
+# row is newer. An older-looking file holds its rows with the last read's end. With
 # no such read, or a gap after it, `reach` is the end of that export's oldest day.
 
 
@@ -146,7 +160,8 @@ async def poll_urlhaus(conn):
             logger.info("urlhaus: read less than 5 minutes ago, skipping")
             return
         last = get_last_read(conn, "urlhaus")
-        missing = set(last.get("held", []))
+        waiting = last.get("held", {})  # Each id with its reach.
+        missing = set(waiting)
         client = URLhausClient(api_key=ABUSECH_API_KEY)
         async with asyncio.timeout(URLHAUS_TIMEOUT), aclosing(client.stream_recent()) as rows:
             async for ioc in rows:
@@ -178,15 +193,15 @@ async def poll_urlhaus(conn):
             raise ValueError("URLhaus export has no URL from the last 24 hours")
 
         newest = min(newest, now)  # The file can be hours old.
-        held = unreadable - set(last.get("held", [])) - set(last.get("settled", []))
+        new = unreadable - missing - set(last.get("settled", []))
+        new -= _stored_ids(conn, new)
+        gone = missing - unreadable
         if last.get("covers") and newest < parse_time(last["covers"]):
             # A held row that is not in this file can be newer than the file, so it stays held.
             # A newer file looks older if its newest rows are unreadable, so those are held too.
-            waiting = missing - unreadable
-            read = {**last, "held": sorted(held | waiting), "settled": sorted({*last["settled"], *(unreadable - held)})}
-            if held and not waiting:
-                read["reach"] = last["covers"]
-            note = f"Skipped {skipped} unreadable rows, {len(held)} of them new" if unreadable else None
+            read = {**last, "held": {**{i: waiting[i] for i in sorted(gone)}, **dict.fromkeys(sorted(new), last["covers"])},
+                    "settled": sorted({*last["settled"], *(unreadable - new)})}
+            note = f"Skipped {skipped} unreadable rows, {len(new)} of them new" if unreadable else None
             if not update_feed_sync(conn, "urlhaus", added, status="partial" if read["held"] else "ok",
                                     error=note, complete=False, claim=claim, read=read):
                 raise Overtaken
@@ -195,20 +210,20 @@ async def poll_urlhaus(conn):
         # 0.5.0, run again after a rollback, leaves only last_success.
         before = parse_time(last.get("covers") or get_last_success(conn, "urlhaus"))
         gap = bool(before and oldest > before)
-        if missing - unreadable and oldest > parse_time(last["reach"]):
+        if any(oldest > parse_time(waiting[i]) for i in gone):
             gap = True
         reach = before if before and oldest <= before else oldest + timedelta(days=1)
         notes = [GAP] if gap else []
         if unreadable:
-            notes.append(f"Skipped {skipped} unreadable rows, {len(held)} of them new")
+            notes.append(f"Skipped {skipped} unreadable rows, {len(new)} of them new")
             logger.warning("urlhaus: %s", notes[-1])
-        covered = before if held else newest
+        covered = before if new else newest
         recorded = update_feed_sync(
-            conn, "urlhaus", added, status="partial" if gap or held else "ok",
+            conn, "urlhaus", added, status="partial" if gap or new else "ok",
             error="; ".join(notes) or None, started=covered and covered.isoformat(), complete=bool(covered),
             gap=gap, claim=claim,
-            read={"covers": newest.isoformat(), "reach": reach.isoformat(),
-                  "held": sorted(held), "settled": sorted(unreadable - held)},
+            read={"covers": newest.isoformat(), "held": dict.fromkeys(sorted(new), reach.isoformat()),
+                  "settled": sorted(unreadable - new)},
         )
         if not recorded:
             raise Overtaken
