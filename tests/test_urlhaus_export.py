@@ -327,6 +327,13 @@ def test_a_url_dated_ahead_does_not_move_the_covered_time_ahead(conn, abuse):
     assert _poll(conn)["last_success"] <= _ago(0)
 
 
+def test_a_url_dated_ahead_does_not_make_an_old_file_fresh(conn, abuse):
+    ahead = urlhaus_row(900, "http://evil.example/x", -0.5)
+    abuse["answer"] = _send(urlhaus_export(ahead, newest_days=5))
+    row = _poll(conn)
+    assert row["status"] == "error" and "last 24 hours" in row["error_message"]
+
+
 def test_a_row_without_an_id_keeps_its_name_when_its_state_changes(conn, abuse):
     def row(url, online):
         return urlhaus_row("x", url, 10).replace('"online","None"', online)

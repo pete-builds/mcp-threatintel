@@ -157,7 +157,7 @@ async def poll_urlhaus(conn):
                     missing.discard(json.loads(ioc["raw_json"])["id"])
                 when = parse_time(ioc["first_seen"])
                 # A strange date, past or future, says nothing about this file.
-                if now - URLHAUS_MAX_AGE <= when <= now + timedelta(days=1):
+                if now - URLHAUS_MAX_AGE <= when <= now + timedelta(minutes=5):
                     days.add(when.date())
                     oldest = min(oldest or when, when)
                     newest = max(newest or when, when)
