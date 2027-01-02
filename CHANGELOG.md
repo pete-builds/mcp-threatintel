@@ -15,14 +15,21 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
 ### Changed
 
-- A row of the MalwareBazaar export that cannot be read makes the feed `partial`
-  until a later export has it whole. If the row leaves the export unread, that is
-  a gap like a long outage.
+- The latest 100 samples are still asked from the API after each export, for what
+  the export lacks: tags, file size and `last_seen`. Samples in the cache keep
+  these fields. If more than 100 samples come in one hour, the others have no tags.
+  If this request fails, that is in the poller's log only.
+- A file name that breaks its row costs the fields after the hashes, not the
+  sample. A row with an unreadable date or hash makes the feed `partial` until a
+  later export has it whole. If it leaves the export unread, that is a gap.
 - `last_success` of MalwareBazaar is the date of the newest sample that was read.
-- The export has no tags, file size or `last_seen`. New MalwareBazaar records do
-  not have them, and samples cached before keep their tags.
 - The abuse.ch key is in the export's URL. It stays out of logs, error text,
   cached records and tool answers, as it does for URLhaus.
+
+### Known limits
+
+- An unreadable row in the very first read makes the feed `partial` while the
+  export lists it. If it leaves the export unread, no gap is recorded.
 
 ## 0.6.0 (2027-01-02)
 

@@ -51,7 +51,31 @@ def _count(conn):
 
 
 def _bad(n, age_hours=1):
-    return bazaar_row(n, age_hours).replace('"Mozi"', '"Mo"zi"')
+    """Broken in its first four fields."""
+    return bazaar_row(n, age_hours).replace(f'"{n:064x}"', f'"{n:064x}"x')
+
+
+def _named(n, name, age_hours=1):
+    return bazaar_row(n, age_hours).replace("a, b.exe", name)
+
+
+def _sample(n, age_hours=1, **fields):
+    """A sample as the API sends it."""
+    added = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+    return {
+        "sha256_hash": f"{n:064x}", "md5_hash": f"{n:032x}", "sha1_hash": f"{n:040x}",
+        "first_seen": f"{added:%Y-%m-%d %H:%M:%S}", "last_seen": None, "file_name": "api.exe", "file_size": 77,
+        "file_type": "dll", "signature": "Other", "tags": ["GuLoader"], "reporter": "someone", **fields,
+    }
+
+
+def _api(*samples):
+    return _send(json.dumps({"query_status": "ok", "data": samples}).encode())
+
+
+def _found(conn, n):
+    """The stored row of each hash of sample ``n``."""
+    return [dict(r) for length in (64, 32, 40) for r in db.lookup_indicator(conn, f"{n:0{length}x}")]
 
 
 # --- No gap between polls -------------------------------------------------
@@ -131,8 +155,8 @@ def test_a_sample_with_a_strange_old_date_does_not_hide_a_gap(conn, abuse):
 
 @pytest.mark.parametrize("bad", [
     _bad(900), '"half a row\r\n', bazaar_row(900, 1, "not a hash"), bazaar_row(900, 1, "a" * 63),
-    bazaar_row(900, 1).replace('"20', '"x'),
-], ids=["quotes", "half", "no hash", "short hash", "no date"])
+    bazaar_row(900, 1).replace('"20', '"x'), _named(900, 'a"b').replace(f'"{900:064x}"', '"<b>"'), _named(900, 'a"b').replace('"20', '"x'),
+], ids=["quotes", "half", "no hash", "short hash", "no date", "name and hash", "name and date"])
 def test_an_unreadable_row_is_reported_and_costs_nothing_else(conn, abuse, bad):
     before = _ago(1)
     db.update_feed_sync(conn, "malwarebazaar", 0, started=before)
@@ -143,6 +167,53 @@ def test_an_unreadable_row_is_reported_and_costs_nothing_else(conn, abuse, bad):
     row = _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1))))
     assert (row["status"], row["last_gap"]) == ("ok", None) and row["last_success"] > before
     assert db.lookup_indicator(conn, f"{900:064x}")
+
+
+@pytest.mark.parametrize("bad", ["", _bad(900)], ids=["whole", "with an unreadable row"])
+def test_an_outage_after_the_first_read_is_a_gap(conn, abuse, monkeypatch, bad):
+    class Then(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - timedelta(hours=72)
+
+    with monkeypatch.context() as then:
+        then.setattr(poller, "datetime", Then)
+        row = _poll(conn, abuse, _send(bazaar_export(bad, newest_hours=72, oldest_hours=119.9)))
+    assert row["status"] == ("partial" if bad else "ok") and _ago(72.1) < row["last_success"] < _ago(71.9)
+    assert _poll(conn, abuse, _send(bazaar_export()))["last_gap"]
+
+
+BROKEN_NAMES = {
+    "a quote": 'a"b.exe',
+    "a quote and a comma": 'a","b.exe',
+    "not UTF-8": "a\xff.exe",
+    "a line break": "a\nb.exe",
+    "two line breaks": "a\n\nb.exe",
+    "a comment": 'a\n# "first_seen_utc","sha256_hash","md5_hash","sha1_hash","file_name","file_type_guess","signature"',
+    "many quoted fields and a line break": "a" + '","' * 12 + "\nb.exe",
+    "a whole row": "a\n" + bazaar_row(950, 1).rstrip(),
+    "the start of a row": "a\n" + bazaar_row(950, 1).split("a, b.exe")[0] + "x",
+    "the start of a row, escaped": "a\n" + bazaar_row(950, 1).split("a, b.exe")[0].replace('"', '""') + "x",
+}
+
+
+@pytest.mark.parametrize("name", BROKEN_NAMES.values(), ids=BROKEN_NAMES)
+def test_a_file_name_cannot_break_or_forge_a_sample(conn, abuse, name):
+    db.update_feed_sync(conn, "malwarebazaar", 0, started=_ago(1))
+    row = _poll(conn, abuse, _send(bazaar_export(_named(900, name) + bazaar_row(901, 1)).decode().encode("latin-1")))
+    assert (row["status"], row["error_message"], row["last_gap"]) == ("ok", None, None)
+    assert row["last_success"] > _ago(0.1)
+    (sha256, *others) = _found(conn, 900)
+    assert len(others) == 2 and sha256["first_seen"] > _ago(1.1)
+    assert json.loads(sha256["raw_json"])["sha1_hash"] == f"{900:040x}"
+    assert _found(conn, 950) == []  # The name is no sample.
+    assert len(_found(conn, 901)) == 3 and _count(conn) == 3 * 99  # The next row is.
+
+
+def test_a_file_that_ends_inside_a_file_name_is_cut(conn, abuse):
+    body = BAZAAR_HEADER + "".join(bazaar_row(n, n) for n in range(40)) + _named(900, "a\nb")
+    row = _poll(conn, abuse, _send(body[:body.rindex("\n", 0, -2) + 1].encode(), declared=0))
+    assert (row["status"], row["error_message"]) == ("error", "MalwareBazaar export ends in the middle of a row")
 
 
 def test_a_row_that_leaves_the_export_unread_is_a_gap(conn, abuse):
@@ -158,6 +229,8 @@ WHOLE = bazaar_export()
 BROKEN = {
     "cut short": _send(WHOLE[:-500], declared=len(WHOLE)),
     "cut in a row, length not given": _send(WHOLE[:-30], declared=0),
+    "cut in the last field of a row with a quote in its name": _send(
+        bazaar_export()[:-2] + b"\r\n" + _named(950, 'a"b').encode()[:-5], declared=0),
     "cut between rows": _send(bazaar_export(oldest_hours=0.5)),
     "connection dropped": _drop,
     "empty": _send(b""),
@@ -206,6 +279,125 @@ def test_a_download_that_takes_too_long_is_dropped(conn, abuse, monkeypatch):
 
     row = _poll(conn, abuse, drip)
     assert (row["status"], row["error_message"]) == ("error", "TimeoutError")
+
+
+# --- What only the API has ------------------------------------------------
+
+
+def test_a_new_sample_is_found_by_its_tag(conn, abuse):
+    abuse["api"] = _api(_sample(900, last_seen="2099-01-01 00:00:00"), _sample(901))
+    row = _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1))))
+    assert (row["status"], row["error_message"], row["records_added"]) == ("ok", None, 3 * 98)
+    assert abuse["posts"] == [("/api/v1/", KEY, "query=get_recent&selector=100")]
+    db.rebuild_fts(conn)
+    found = {r["indicator"] for r in db.search_iocs_fts(conn, "GuLoader", source="malwarebazaar")}
+    assert {f"{900:064x}", f"{900:032x}", f"{900:040x}", f"{901:064x}"} <= found
+
+
+def test_the_api_adds_and_the_export_wins(conn, abuse):
+    later = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="seconds")
+    for read in range(3):  # Two reads later the sample is not among the latest 100.
+        abuse["api"] = _api(_sample(900, last_seen=later, imphash="f" * 32)) if read == 0 else _api()
+        _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1))))
+        for row in _found(conn, 900):
+            assert (row["tags"], row["last_seen"]) == ("GuLoader", later)
+            assert (row["malware_family"], row["threat_type"]) == ("Mozi", "exe")
+            record = json.loads(row["raw_json"])
+            assert (record["file_name"], record["signature"], record["file_type"]) == ("a, b.exe", "Mozi", "exe")
+            assert (record["file_size"], record["tags"], record["imphash"]) == (77, ["GuLoader"], "f" * 32)
+            assert record["mime_type"] == "application/x-dosexec"
+    assert len(_found(conn, 900)) == 3
+
+
+def test_an_empty_answer_of_the_api_removes_nothing(conn, abuse):
+    abuse["api"] = _api(_sample(900, last_seen="2026-12-31 00:00:00"))
+    _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1))))
+    before = [(r["tags"], r["last_seen"], r["raw_json"]) for r in _found(conn, 900)]
+    abuse["api"] = _api(_sample(900, last_seen=None, tags=None, signature=None, file_size=77, file_name=None))
+    _poll(conn, abuse)
+    after = [(r["tags"], r["last_seen"], r["raw_json"]) for r in _found(conn, 900)]
+    assert [a[:2] for a in after] == [b[:2] for b in before]
+    assert [json.loads(a[2]) for a in after] == [json.loads(b[2]) for b in before]
+
+
+def test_the_api_completes_a_sample_whose_row_was_broken(conn, abuse):
+    abuse["api"] = _api(_sample(900))
+    for _ in range(2):
+        _poll(conn, abuse, _send(bazaar_export(_named(900, 'a"b'))))
+        abuse["api"] = _api()
+        row = _found(conn, 900)[0]
+        assert (row["malware_family"], row["threat_type"], json.loads(row["raw_json"])["file_name"]) == ("Other", "dll", "api.exe")
+
+
+def test_two_samples_with_one_md5_are_not_mixed(conn, abuse):
+    abuse["api"] = _api(_sample(901, md5_hash=f"{900:032x}"))
+    _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1))))
+    (row,) = db.lookup_indicator(conn, f"{900:032x}")
+    assert json.loads(row["raw_json"])["sha256_hash"] == f"{900:064x}" and row["tags"] is None
+
+
+API_FAILURES = {
+    "refused": _send(b"", 403),
+    "key refused": _send(b'{"query_status": "unknown_auth_key"}'),
+    "server error": _send(b"", 500),
+    "redirected": _redirect,
+    "connection dropped": _drop,
+    "a web page": _echo,
+    "half a list": _api(_sample(900), "no sample"),
+    "a sample that cannot be stored": _api(_sample(900), _sample(901, signature=["x"])),
+    "no list": _send(b'{"query_status": "ok", "data": null}'),
+}
+
+
+@pytest.mark.parametrize("bad", ["", _bad(950)], ids=["ok", "partial"])
+@pytest.mark.parametrize("answer", API_FAILURES.values(), ids=API_FAILURES)
+def test_a_failure_of_the_api_is_only_logged(conn, abuse, caplog, answer, bad):
+    abuse["api"] = answer
+    row = _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1) + bad)))
+    assert row["status"] == ("partial" if bad else "ok")
+    assert row["error_message"] == ("Skipped 1 unreadable rows" if bad else None)
+    assert row["last_success"] > _ago(0.1) and row["last_gap"] is None
+    assert "no tags for the latest samples" in caplog.text and KEY not in caplog.text
+    assert _found(conn, 900)[0]["tags"] is None and _count(conn) == 3 * 98
+    assert all(post[1] == KEY and KEY not in post[0] + post[2] for post in abuse["posts"])
+
+
+def test_a_key_that_is_no_header_is_not_in_the_log(conn, abuse, monkeypatch, caplog):
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY + "\n")
+    _poll(conn, abuse, _send(bazaar_export()))
+    assert KEY not in caplog.text and KEY not in "\n".join(conn.iterdump())
+
+
+def test_an_api_that_takes_too_long_is_dropped(conn, abuse, monkeypatch, caplog):
+    monkeypatch.setattr(poller, "BAZAAR_API_TIMEOUT", 0.2)
+    abuse["api"] = lambda handler: time.sleep(1)
+    assert _poll(conn, abuse, _send(bazaar_export()))["status"] == "ok"
+    assert "TimeoutError" in caplog.text
+
+
+def test_the_api_is_not_asked_after_a_failed_export(conn, abuse):
+    assert _poll(conn, abuse, _send(b"", 403))["status"] == "error"
+    assert abuse["posts"] == []
+
+
+def test_a_sample_of_0_6_0_keeps_its_record_and_its_dates(conn, abuse):
+    client = abusech.MalwareBazaarClient(KEY)
+    abuse["api"] = _api(_sample(900, last_seen="2027-01-01 12:00:00"))
+
+    async def read():
+        try:
+            return await client.get_recent()
+        finally:
+            await client.close()
+
+    for ioc in asyncio.run(read()):  # What 0.6.0 did.
+        db.upsert_ioc(conn, **ioc)
+    conn.commit()
+    abuse["api"] = _api()
+    _poll(conn, abuse, _send(bazaar_export(bazaar_row(900, 1))))
+    for row in _found(conn, 900):
+        assert (row["last_seen"], row["tags"]) == ("2027-01-01T12:00:00+00:00", "GuLoader")
+        assert json.loads(row["raw_json"])["file_size"] == 77
 
 
 # --- How often ------------------------------------------------------------

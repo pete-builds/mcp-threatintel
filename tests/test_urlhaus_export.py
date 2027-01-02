@@ -92,6 +92,17 @@ def test_a_few_malformed_rows_are_reported_and_cost_nothing_else(conn, abuse):
     assert "Skipped 3" in row["error_message"]
 
 
+def test_a_urlhaus_row_is_read_by_the_rules_of_urlhaus(conn, abuse):
+    """Not by those of MalwareBazaar, which writes "n/a" for nothing and a space after a comma."""
+    named = urlhaus_row(900, "http://named.example/", 1).replace('"elf,Mozi"', '"n/a"').replace('"someone"', '"n/a"')
+    spaced = urlhaus_row(901, "http://spaced.example/", 1).replace('","', '", "')
+    abuse["answer"] = _send(urlhaus_export(named + spaced, count=400))
+    assert "Skipped 1 " in _poll(conn)["error_message"]
+    (row,) = db.lookup_indicator(conn, "http://named.example/")
+    record = json.loads(row["raw_json"])
+    assert (row["tags"], record["tags"], record["reporter"]) == ("n/a", ["n/a"], "n/a")
+
+
 def _bad(n, status="online"):
     return urlhaus_row(n, "http://bad.example/", 10).replace("online", status).replace('"someone"', '"some"one"')
 
@@ -284,7 +295,7 @@ def test_a_held_row_that_an_older_file_has_whole_is_settled(conn, abuse, monkeyp
 @pytest.mark.parametrize("before", ["", _bad(901)])
 def test_a_new_unreadable_row_in_a_file_that_looks_older_is_held(conn, abuse, monkeypatch, before):
     """The newest URL was withdrawn, and the one after it came damaged."""
-    _poll_at(conn, abuse, monkeypatch, 31)
+    _poll_at(conn, abuse, monkeypatch, 30.9)  # Not 31: the next export would begin where this one ends.
     first = _poll_at(conn, abuse, monkeypatch, 1, before)
     last = db.get_last_read(conn, "urlhaus")
     row = _poll_at(conn, abuse, monkeypatch, 0.9, _bad(902), file_age=0.2)
@@ -297,7 +308,7 @@ def test_a_new_unreadable_row_in_a_file_that_looks_older_is_held(conn, abuse, mo
 
 def test_each_held_row_has_its_own_reach(conn, abuse, monkeypatch):
     """902 was withdrawn. It was held after a later read than 901, which the last file has whole."""
-    _poll_at(conn, abuse, monkeypatch, 31)
+    _poll_at(conn, abuse, monkeypatch, 30.9)
     _poll_at(conn, abuse, monkeypatch, 1, _bad(901))
     _poll_at(conn, abuse, monkeypatch, 0.9, _bad(902), file_age=0.2)
     row = _poll_at(conn, abuse, monkeypatch, 0, urlhaus_row(901, "http://bad.example/", 2))
@@ -633,7 +644,7 @@ async def test_a_long_line_inside_one_chunk_is_dropped():
             yield urlhaus_export(urlhaus_row(900, "http://evil.example/" + "x" * 80_000, 1))
 
     with pytest.raises(abusech.FeedError, match="larger"):
-        async for _ in abusech._read_export(Reply(), "URLhaus", abusech.EXPORT_COLUMNS, 10**9, abusech._export_row):
+        async for _ in abusech._read_export(Reply()):
             pass
 
 

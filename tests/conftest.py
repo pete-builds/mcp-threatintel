@@ -114,11 +114,11 @@ KEY = "canary-key-5f1d"
 
 @pytest.fixture()
 def abuse(monkeypatch):
-    """The stand-in. ``state["answer"]`` writes the reply."""
+    """The stand-in. ``state["answer"]`` writes the reply, and ``state["api"]`` the one to a POST."""
     from mcp_threatintel import poller
     from mcp_threatintel.clients.base import BaseClient
 
-    state = {"paths": []}
+    state = {"paths": [], "posts": [], "api": _send(b"", 500)}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -127,6 +127,14 @@ def abuse(monkeypatch):
                 state["answer"](self)
             except OSError:
                 pass  # The client hung up, which some tests want.
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            state["posts"].append((self.path, self.headers["Auth-Key"], body))
+            try:
+                state["api"](self)
+            except OSError:
+                pass
 
         def log_message(self, *args):
             pass
