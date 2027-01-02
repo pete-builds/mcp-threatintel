@@ -375,6 +375,28 @@ def test_a_stored_row_that_comes_damaged_again_is_not_held(conn, abuse, monkeypa
         assert _poll_at(conn, abuse, monkeypatch, 1, _bad(901), file_age=age)["status"] == "ok"
 
 
+def test_one_held_row_that_may_have_left_unread_is_a_gap(conn, abuse, monkeypatch):
+    """The last file reaches back far enough for 902, and not for 901."""
+    _poll_at(conn, abuse, monkeypatch, 40)
+    _poll_at(conn, abuse, monkeypatch, 31, _bad(901))
+    _poll_at(conn, abuse, monkeypatch, 30.95, _bad(902), file_age=0.09)
+    assert set(db.get_last_read(conn, "urlhaus")["held"]) == {"901", "902"}
+    row = _poll_at(conn, abuse, monkeypatch, 1.1)
+    assert row["status"] == "partial" and row["last_gap"]
+
+
+@pytest.mark.parametrize("raw,status", [('{"id": 901}', "ok"), ("{'id': '901'}", "partial")])
+def test_the_stored_ids_of_an_older_cache(conn, abuse, raw, status):
+    """0.5.0 wrote ids as numbers too, and older builds wrote what is not JSON."""
+    abuse["answer"] = _send(urlhaus_export(urlhaus_row(7, "http://old.example/", 20), count=400))
+    _poll(conn)
+    assert conn.execute("UPDATE iocs SET raw_json = ? WHERE indicator LIKE '%old.example%'", (raw,)).rowcount == 1
+    conn.commit()
+    abuse["answer"] = _send(urlhaus_export(_bad(901), count=400))
+    row = _poll(conn)
+    assert (row["status"], "could not" in (row["error_message"] or "")) == (status, False)
+
+
 def test_a_url_dated_ahead_does_not_move_the_covered_time_ahead(conn, abuse):
     abuse["answer"] = _send(urlhaus_export(urlhaus_row(900, "http://evil.example/x", -0.5)))
     assert _poll(conn)["last_success"] <= _ago(0)
