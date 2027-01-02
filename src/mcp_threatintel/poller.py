@@ -105,7 +105,7 @@ def _stored_ids(conn, ids: set[str], since: datetime) -> set[str]:
         return set()
     found = conn.execute(
         "SELECT id FROM (SELECT CASE WHEN json_valid(raw_json) THEN CAST(json_extract(raw_json, '$.id') AS TEXT) END AS id"
-        f" FROM iocs WHERE source = 'urlhaus' AND first_seen >= ?) WHERE id IN ({','.join('?' * len(ids))})",
+        f" FROM iocs WHERE source = 'urlhaus' AND last_seen >= ?) WHERE id IN ({','.join('?' * len(ids))})",
         (since.isoformat(), *sorted(ids)),
     )
     return {row[0] for row in found}

@@ -387,10 +387,14 @@ def test_one_held_row_that_may_have_left_unread_is_a_gap(conn, abuse, monkeypatc
 
 @pytest.mark.parametrize("raw,status", [('{"id": 901}', "ok"), ("{'id': '901'}", "partial")])
 def test_the_stored_ids_of_an_older_cache(conn, abuse, raw, status):
-    """0.5.0 wrote ids as numbers too, and older builds wrote what is not JSON."""
+    """0.5.0 wrote ids as numbers too, and kept the first date of a URL that was listed again.
+
+    Older builds wrote what is not JSON.
+    """
     abuse["answer"] = _send(urlhaus_export(urlhaus_row(7, "http://old.example/", 20), count=400))
     _poll(conn)
-    assert conn.execute("UPDATE iocs SET raw_json = ? WHERE indicator LIKE '%old.example%'", (raw,)).rowcount == 1
+    old = "UPDATE iocs SET raw_json = ?, first_seen = ? WHERE indicator LIKE '%old.example%'"
+    assert conn.execute(old, (raw, _ago(60))).rowcount == 1
     conn.commit()
     abuse["answer"] = _send(urlhaus_export(_bad(901), count=400))
     row = _poll(conn)
