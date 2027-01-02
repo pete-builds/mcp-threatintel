@@ -173,7 +173,7 @@ def _poll_at(conn, abuse, monkeypatch, days_ago, extra="", count=120):
 
 
 def test_a_damaged_row_that_the_next_export_has_whole_leaves_no_gap(conn, abuse):
-    abuse["answer"] = _send(urlhaus_export(count=400))
+    abuse["answer"] = _send(urlhaus_export(count=400, newest_days=1 / 24))
     before = _poll(conn)["last_success"]
     abuse["answer"] = _send(urlhaus_export(_bad(900), count=400))
     row = _poll(conn)
@@ -216,6 +216,7 @@ READS = {
     "the held row was withdrawn": ([(9, ""), (8, _bad(901)), (1, "")], "ok", False, 1),
     "the held row was withdrawn after the first read": ([(1, _bad(901)), (0.9, "")], "ok", False, 0.9),
     "the held row may have left unread": ([(31, ""), (29.5, _bad(901)), (0, "")], "partial", True, 0),
+    "the same, with a read in the oldest day": ([(50, ""), (20.5, _bad(901)), (19.7, "")], "partial", True, 19.7),
     "the same after the first read": ([(20, _bad(901)), (0, "")], "partial", True, 0),
     "the held row was withdrawn after a gap": ([(60, ""), (20, _bad(901)), (19.9, "")], "ok", True, 19.9),
     "a held row without an id, next day": ([(3, ""), (2, NO_ID), (1, "")], "ok", False, 1),
@@ -287,6 +288,57 @@ def test_a_download_that_a_newer_one_overtook_does_not_count(conn, abuse, tmp_pa
     abuse["answer"] = answer
     row = _poll(conn)
     assert newer[0]["status"] == "partial" and row == newer[0]
+
+
+def test_an_overtaken_download_stops_storing(conn, abuse, tmp_path):
+    """It resumes late, with rows that have the same dates as the newer ones."""
+    evil = urlhaus_row(902, "http://evil.example/x", 1)
+    old = [r.encode() for r in urlhaus_rows(count=5000)]
+
+    def answer(handler):
+        handler.send_response(200)
+        handler.end_headers()
+        handler.wfile.write(URLHAUS_HEADER.encode() + b"".join(old[:2500]))
+        reader = sqlite3.connect(tmp_path / "t.db")
+        deadline = time.monotonic() + 5
+        while not _count(reader) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        reader.close()
+        abuse["answer"] = _send(urlhaus_export(evil.replace("online", "offline")))
+        other = db.init_db(str(tmp_path / "t.db"))
+        _poll(other)
+        other.close()
+        handler.wfile.write(evil.encode() + b"".join(old[2500:]))
+
+    abuse["answer"] = answer
+    _poll(conn)
+    assert json.loads(_evil(conn)["raw_json"])["url_status"] == "offline"
+    assert not db.lookup_indicator(conn, "http://h4900.example/a,b")
+
+
+def test_an_old_file_covers_only_up_to_its_newest_url(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(newest_days=20 / 24))
+    row = _poll(conn)
+    assert row["status"] == "ok" and _ago(20.1 / 24) < row["last_success"] < _ago(19.9 / 24)
+
+
+def test_a_url_dated_ahead_does_not_move_the_covered_time_ahead(conn, abuse):
+    abuse["answer"] = _send(urlhaus_export(urlhaus_row(900, "http://evil.example/x", -0.5)))
+    assert _poll(conn)["last_success"] <= _ago(0)
+
+
+def test_a_row_without_an_id_keeps_its_name_when_its_state_changes(conn, abuse):
+    def row(url, online):
+        return urlhaus_row("x", url, 10).replace('"online","None"', online)
+
+    one = "http://bad.example/"
+    abuse["answer"] = _send(urlhaus_export(row(one, '"online","2026-12-30 10:00:00"'), count=400))
+    assert _poll(conn)["status"] == "partial"
+    again = row(one, '"offline","2026-12-30 11:00:00"')
+    abuse["answer"] = _send(urlhaus_export(again, count=400))
+    assert _poll(conn)["status"] == "ok"
+    abuse["answer"] = _send(urlhaus_export(again + row("http://new.example/", '"online","None"'), count=400))
+    assert "1 of them new" in _poll(conn)["error_message"]
 
 
 def test_an_export_of_unreadable_rows_is_dropped_early(conn, abuse, monkeypatch):

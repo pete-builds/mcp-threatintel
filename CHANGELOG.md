@@ -24,6 +24,7 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
   it may have left the export unread, the feed stays `partial` for 30 days. An
   export with more than 2,000 such rows, or more than 1%, is a failed sync.
 - `last_attempt` of URLhaus is the start of a download until that download ends.
+  `last_success` is the date of the newest URL in the last whole export.
 - The URLhaus records that `get_evidence` returns no longer have `host`,
   `blacklists` and `larted`. The export does not contain them.
 - The first poll after this upgrade reads URLhaus from the start, so the feed is

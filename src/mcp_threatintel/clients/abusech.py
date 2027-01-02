@@ -116,7 +116,11 @@ async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | str]:
 def _row_name(line: bytes) -> str:
     """The row's id if it has one. Its other fields can change between exports."""
     record = re.match(rb'"?([0-9]{1,20})"?,', line)
-    return record[1].decode() if record else hashlib.sha256(line).hexdigest()[:16]
+    if record:
+        return record[1].decode()
+    # Without an id: its text, less url_status and last_online, which change.
+    line = re.sub(rb'("https?://[^"]*"),"\w+","[^"]*"', rb"\1", line, count=1)
+    return hashlib.sha256(line).hexdigest()[:16]
 
 
 def _export_row(columns: list[str], line: bytes) -> dict | None:

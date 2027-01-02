@@ -25,7 +25,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, get_last_read, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, holds_claim, get_last_read, clear_pulse_indicators, prune_vulnerabilities
 from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
 
 load_dotenv()
@@ -85,7 +85,14 @@ def _record_sync(conn, source: str, added: int, started: str, gap: bool) -> None
     update_feed_sync(conn, source, added, status="partial" if gap else "ok", error=note, started=started, gap=gap)
 
 
-def _store_iocs(conn, iocs: list[dict]) -> int:
+class Overtaken(Exception):
+    """A newer download of the same feed has started."""
+
+
+def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
+    if not holds_claim(conn, "urlhaus", claim):
+        conn.rollback()
+        raise Overtaken
     for ioc in iocs:
         upsert_ioc(conn, **ioc)
     conn.commit()
@@ -97,21 +104,21 @@ def _store_iocs(conn, iocs: list[dict]) -> int:
 # unreadable for the first time. It can be damaged on the way, and whole next time.
 #
 #   This export                                          Status    Gap   last_success
-#   ---------------------------------------------------  --------  ----  -------------------
-#   does not reach back to the last whole read           partial   yes   this read
+#   ---------------------------------------------------  --------  ----  --------------------
+#   does not reach back to the last whole read           partial   yes   its newest URL
 #   has a held row whole, or unreadable again (that is
-#     how abuse.ch publishes it)                         ok        -     this read
+#     how abuse.ch publishes it)                         ok        -     its newest URL
 #   lacks a held row, but reaches back to `reach`: the
-#     row was withdrawn                                  ok        -     this read
-#   lacks a held row, and does not reach back that far   partial   yes   this read
-#   has rows to hold                                     partial   -     the read before
+#     row was withdrawn                                  ok        -     its newest URL
+#   lacks a held row, and does not reach back that far   partial   yes   its newest URL
+#   has rows to hold                                     partial   -     as the read before it
 #   is refused, or the download failed                   error     -     does not move
-#   was overtaken by a newer download                    nothing is recorded
+#   was overtaken by a newer download                    nothing more is stored
 #
 # With several at once, each does its part and "partial" wins. A gap keeps the
 # feed "partial" for 30 days (evidence.coverage), whatever the later reads say.
 # `reach` is the read before the one that held the row, so the row is newer. With
-# no such read, or a gap after it, `reach` is the oldest day of that export.
+# no such read, or a gap after it, `reach` is the end of that export's oldest day.
 
 
 async def poll_urlhaus(conn):
@@ -156,9 +163,9 @@ async def poll_urlhaus(conn):
                     newest = max(newest or when, when)
                 batch.append(ioc)
                 if len(batch) >= URLHAUS_BATCH:
-                    added += _store_iocs(conn, batch)
+                    added += _store_iocs(conn, batch, claim)
                     batch = []
-        added += _store_iocs(conn, batch)
+        added += _store_iocs(conn, batch, claim)
         if skipped * 100 > added:
             raise ValueError(f"{skipped} of {added + skipped} rows in the URLhaus export could not be read")
         # Days and not the oldest date: one strange row must not make a cut file look whole.
@@ -168,28 +175,30 @@ async def poll_urlhaus(conn):
             raise ValueError("URLhaus export has no URL from the last 24 hours")
 
         # 0.5.0, run again after a rollback, leaves only last_success.
-        before = parse_time(last.get("started") or get_last_success(conn, "urlhaus"))
+        before = parse_time(last.get("covers") or get_last_success(conn, "urlhaus"))
         gap = bool(before and oldest > before)
         if missing - unreadable and oldest > parse_time(last["reach"]):
             gap = True
         held = unreadable - set(last.get("held", [])) - set(last.get("settled", []))
-        reach = max(before or oldest, oldest + timedelta(days=1))
+        reach = before if before and oldest <= before else oldest + timedelta(days=1)
         notes = [GAP] if gap else []
         if unreadable:
             notes.append(f"Skipped {skipped} unreadable rows, {len(held)} of them new")
             logger.warning("urlhaus: %s", notes[-1])
-        covered = before if held else now
+        newest = min(newest, now)  # The file can be hours old.
+        covered = before if held else newest
         recorded = update_feed_sync(
             conn, "urlhaus", added, status="partial" if gap or held else "ok",
             error="; ".join(notes) or None, started=covered and covered.isoformat(), complete=bool(covered),
             gap=gap, claim=claim,
-            read={"started": now.isoformat(), "reach": reach.isoformat(),
+            read={"covers": newest.isoformat(), "reach": reach.isoformat(),
                   "held": sorted(held), "settled": sorted(unreadable - held)},
         )
         if not recorded:
-            logger.warning("urlhaus: a newer download has started, so this one does not count")
-            return
+            raise Overtaken
         logger.info("urlhaus: upserted %d IOCs", added)
+    except Overtaken:
+        logger.warning("urlhaus: a newer download has started, so this one does not count")
     except Exception as e:
         reason = str(e) or type(e).__name__  # A timeout has no text.
         logger.error("urlhaus poll failed: %s", reason)

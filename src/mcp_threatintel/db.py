@@ -414,6 +414,16 @@ def claim_download(conn: sqlite3.Connection, source: str, wait: timedelta) -> st
     return now.isoformat() if claimed else None
 
 
+def holds_claim(conn: sqlite3.Connection, source: str, claim: str) -> bool:
+    """Whether no newer download has been claimed. It stays so until the caller commits.
+
+    A write that changes nothing: it takes the lock that a new claim needs.
+    """
+    return conn.execute(
+        "UPDATE feed_sync SET last_request = last_request WHERE source = ? AND last_request = ?", (source, claim)
+    ).rowcount == 1
+
+
 def get_last_read(conn: sqlite3.Connection, source: str) -> dict:
     """What the last whole read of this feed left behind, as its poller saved it."""
     row = conn.execute("SELECT last_read FROM feed_sync WHERE source = ?", (source,)).fetchone()
