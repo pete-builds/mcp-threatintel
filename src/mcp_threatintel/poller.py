@@ -191,7 +191,8 @@ async def poll_urlhaus(conn):
             conn, "urlhaus", added, status="partial" if gap or held else "ok",
             error="; ".join(notes) or None, started=covered and covered.isoformat(), complete=bool(covered),
             gap=gap, claim=claim,
-            read={"covers": newest.isoformat(), "reach": reach.isoformat(),
+            # An older file takes nothing away from what earlier reads covered.
+            read={"covers": max(newest, before or newest).isoformat(), "reach": reach.isoformat(),
                   "held": sorted(held), "settled": sorted(unreadable - held)},
         )
         if not recorded:

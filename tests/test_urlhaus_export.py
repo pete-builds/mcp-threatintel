@@ -322,6 +322,16 @@ def test_an_old_file_covers_only_up_to_its_newest_url(conn, abuse):
     assert row["status"] == "ok" and _ago(20.1 / 24) < row["last_success"] < _ago(19.9 / 24)
 
 
+def test_an_older_file_does_not_shorten_what_is_covered(conn, abuse):
+    """The next read measures its gap from here."""
+    abuse["answer"] = _send(WHOLE)
+    _poll(conn)
+    covers = db.get_last_read(conn, "urlhaus")["covers"]
+    abuse["answer"] = _send(urlhaus_export(newest_days=20 / 24))
+    assert _poll(conn)["status"] == "ok"
+    assert db.get_last_read(conn, "urlhaus")["covers"] == covers
+
+
 def test_a_url_dated_ahead_does_not_move_the_covered_time_ahead(conn, abuse):
     abuse["answer"] = _send(urlhaus_export(urlhaus_row(900, "http://evil.example/x", -0.5)))
     assert _poll(conn)["last_success"] <= _ago(0)
@@ -335,16 +345,16 @@ def test_a_url_dated_ahead_does_not_make_an_old_file_fresh(conn, abuse):
 
 
 def test_a_row_without_an_id_keeps_its_name_when_its_state_changes(conn, abuse):
-    def row(url, online):
-        return urlhaus_row("x", url, 10).replace('"online","None"', online)
-
-    one = "http://bad.example/"
-    abuse["answer"] = _send(urlhaus_export(row(one, '"online","2026-12-30 10:00:00"'), count=400))
+    # Made once: its date is taken from the clock.
+    row = urlhaus_row("x", "http://bad.example/", 10)
+    online = row.replace('"online","None"', '"online","2026-12-30 10:00:00"')
+    assert online != row
+    abuse["answer"] = _send(urlhaus_export(online, count=400))
     assert _poll(conn)["status"] == "partial"
-    again = row(one, '"offline","2026-12-30 11:00:00"')
+    again = row.replace('"online","None"', '"offline","2026-12-30 11:00:00"')
     abuse["answer"] = _send(urlhaus_export(again, count=400))
     assert _poll(conn)["status"] == "ok"
-    abuse["answer"] = _send(urlhaus_export(again + row("http://new.example/", '"online","None"'), count=400))
+    abuse["answer"] = _send(urlhaus_export(again + urlhaus_row("x", "http://new.example/", 10), count=400))
     assert "1 of them new" in _poll(conn)["error_message"]
 
 
