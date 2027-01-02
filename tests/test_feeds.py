@@ -11,6 +11,7 @@ from json import dumps, loads
 
 import httpx
 import pytest
+from conftest import urlhaus_export
 
 from mcp_threatintel import db, poller, poller_health
 from mcp_threatintel.clients import otx
@@ -131,7 +132,7 @@ def test_an_older_cache_is_normalised_once(tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM iocs").fetchone()[0] == 3
     assert found["a"]["first_seen"].startswith("2026-01-01")
     assert found["a"]["last_seen"].startswith("2026-01-05")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     conn.close()
 
 
@@ -219,15 +220,6 @@ def test_threatfox_covers_the_days_an_outage_missed(conn, upstream, gap, days):
     assert loads(upstream["requests"][0].content)["days"] == days
 
 
-def _urlhaus(count, newest_age_minutes, spacing_minutes):
-    now = datetime.now(timezone.utc)
-    return _reply({"query_status": "ok", "urls": [
-        {"id": n, "url": f"http://h{n}.example/", "date_added":
-         (now - timedelta(minutes=newest_age_minutes + n * spacing_minutes)).strftime("%Y-%m-%d %H:%M:%S UTC")}
-        for n in range(count)
-    ]})
-
-
 def _bazaar(count, spacing_minutes):
     now = datetime.now(timezone.utc)
     return _reply({"query_status": "ok", "data": [
@@ -240,10 +232,9 @@ def _bazaar(count, spacing_minutes):
 @pytest.mark.parametrize(
     "poll,source,window,missed",
     [
-        (poller.poll_urlhaus, "urlhaus", _urlhaus(1000, 1, 0.01), True),
-        (poller.poll_urlhaus, "urlhaus", _urlhaus(1000, 1, 1), False),  # Reaches back past the last sync.
-        (poller.poll_urlhaus, "urlhaus", _urlhaus(999, 1, 0.01), False),  # Not full.
+        (poller.poll_urlhaus, "urlhaus", lambda request: httpx.Response(200, content=urlhaus_export()), False),
         (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(100, 0.1), True),
+        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(100, 1), False),  # Reaches back past the last sync.
         (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(34, 0.1), False),  # 102 rows, 34 records.
     ],
 )
@@ -263,11 +254,13 @@ def test_a_full_window_that_missed_records_is_partial(conn, upstream, poll, sour
     "poll,source,days,missed",
     [
         (poller.poll_threatfox, "threatfox", 3, False), (poller.poll_threatfox, "threatfox", 30, True),
-        (poller.poll_urlhaus, "urlhaus", 2, False), (poller.poll_urlhaus, "urlhaus", 4, True),
+        (poller.poll_urlhaus, "urlhaus", 2, False), (poller.poll_urlhaus, "urlhaus", 29, False),
+        (poller.poll_urlhaus, "urlhaus", 31, True),
     ],
 )
 def test_an_outage_longer_than_the_feed_covers_is_a_gap(conn, upstream, poll, source, days, missed):
-    upstream["handler"] = _reply({"query_status": "no_result"})
+    export = lambda request: httpx.Response(200, content=urlhaus_export())  # noqa: E731
+    upstream["handler"] = export if source == "urlhaus" else _reply({"query_status": "no_result"})
     db.update_feed_sync(conn, source, 0, started=(datetime.now(timezone.utc) - timedelta(days=days)).isoformat())
     asyncio.run(poll(conn))
     assert bool(_sync(conn, source)["last_gap"]) is missed

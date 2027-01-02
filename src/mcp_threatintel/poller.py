@@ -12,10 +12,12 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sqlite3
 import time
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
@@ -23,8 +25,8 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, clear_pulse_indicators, prune_vulnerabilities
-from mcp_threatintel.evidence import parse_time
+from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, holds_claim, get_last_read, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
 
 load_dotenv()
 
@@ -34,61 +36,210 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("threatintel.poller")
+# These log request URLs and response headers. The URLhaus export URL holds the key.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 DB_PATH = os.getenv("DB_PATH", "/data/threatintel.db")
 ABUSECH_API_KEY = os.getenv("ABUSECH_API_KEY", "")
 
-#: The most records these APIs return in one read. URLhaus also stops at 3 days.
-URLHAUS_WINDOW = 1000
-URLHAUS_REACH = timedelta(days=3)
+#: The URLhaus export holds about 30 days, and every day has thousands of URLs.
+#: With fewer days than this in it, it is cut. Well below 30, because abuse.ch
+#: does not promise an exact span.
+URLHAUS_MIN_DAYS = 25
+URLHAUS_MAX_AGE = timedelta(days=31)
+#: abuse.ch asks for no more than one download every 5 minutes. The hourly loop
+#: is far below that, but a container that keeps restarting is not.
+URLHAUS_MIN_INTERVAL = timedelta(minutes=5)
+URLHAUS_TIMEOUT = 600
+URLHAUS_BATCH = 2000
+#: More unreadable rows than this, or than 1%, and the export is refused.
+URLHAUS_MAX_UNREADABLE = 2000
+
+#: The most records MalwareBazaar returns in one read.
 BAZAAR_WINDOW = 100
 
 #: Bounds one poll of a large subscription. The next poll continues from there.
 OTX_PAGES_PER_POLL = 100
 
 
-def _window_missed_some(
-    conn, source: str, iocs: list[dict], limit: int, reach: timedelta | None = None
-) -> bool:
+def _window_missed_some(conn, source: str, iocs: list[dict], limit: int) -> bool:
     """Whether a "latest N records" feed published records that this read missed.
 
-    True when the window is full and its oldest record is newer than the last
-    sync, or when that sync is further back than the feed reaches.
+    True when the window is full and its oldest record is newer than the last sync.
     """
     last = parse_time(get_last_success(conn, source))
-    if last and reach and datetime.now(timezone.utc) - last > reach:
-        return True
     # MalwareBazaar gives up to three rows, one per hash, for one record.
     records = {ioc["raw_json"]: parse_time(normalize_ts(ioc["first_seen"])) for ioc in iocs}
     dates = [when for when in records.values() if when]
     return bool(last and dates and len(records) >= limit and min(dates) > last)
 
 
+GAP = "The feed published records that one read cannot return, so some were missed"
+
+
 def _record_sync(conn, source: str, added: int, started: str, gap: bool) -> None:
-    note = "The feed published records that one read cannot return, so some were missed" if gap else None
+    note = GAP if gap else None
     if gap:
         logger.warning("%s: %s", source, note)
     update_feed_sync(conn, source, added, status="partial" if gap else "ok", error=note, started=started, gap=gap)
 
 
+class Overtaken(Exception):
+    """A newer download of the same feed has started."""
+
+
+def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
+    if not holds_claim(conn, "urlhaus", claim):
+        conn.rollback()
+        raise Overtaken
+    for ioc in iocs:
+        upsert_ioc(conn, **ioc)
+    conn.commit()
+    return len(iocs)
+
+
+def _stored_ids(conn, ids: set[str], since: datetime) -> set[str]:
+    """Which of these URLhaus ids a read has stored whole, with a date after ``since``."""
+    if not ids:
+        return set()
+    found = conn.execute(
+        "SELECT id FROM (SELECT CASE WHEN json_valid(raw_json) THEN CAST(json_extract(raw_json, '$.id') AS TEXT) END AS id"
+        f" FROM iocs WHERE source = 'urlhaus' AND last_seen >= ?) WHERE id IN ({','.join('?' * len(ids))})",
+        (since.isoformat(), *sorted(ids)),
+    )
+    return {row[0] for row in found}
+
+
+# A whole export answers two questions: does it reach back to the last whole
+# read, and what became of the rows that read held? A row is held when it is
+# unreadable for the first time and not stored yet. It can be damaged on the way,
+# and whole next time.
+#
+#   This export                                          Status    Gap   last_success
+#   ---------------------------------------------------  --------  ----  --------------------
+#   does not reach back to the last whole read           partial   yes   its newest URL
+#   has a held row whole, or unreadable again (that is
+#     how abuse.ch publishes it)                         ok        -     its newest URL
+#   lacks a held row, but reaches back to `reach`: the
+#     row was withdrawn                                  ok        -     its newest URL
+#   lacks a held row, and does not reach back that far   partial   yes   its newest URL
+#   has rows to hold                                     partial   -     as the read before it
+#   is older than the last whole read: settles a held
+#     row that it has, holds its new unreadable rows       ok        -     does not move
+#     and has or leaves held rows                          partial   -     does not move
+#   is refused, or the download failed                   error     -     does not move
+#   was overtaken by a newer download                    nothing more is stored
+#
+# With several at once, each does its part and "partial" wins. A gap keeps the
+# feed "partial" for 30 days (evidence.coverage), whatever the later reads say.
+# Each held row has its own `reach`: the read before the one that held it, so the
+# row is newer. An older-looking file holds its rows with the last read's end. With
+# no such read, or a gap after it, `reach` is the end of that export's oldest day.
+
+
 async def poll_urlhaus(conn):
-    """Poll URLhaus for recent malicious URLs."""
-    started = datetime.now(timezone.utc).isoformat()
+    """Poll URLhaus for every URL added in the last 30 days.
+
+    Rows are committed in batches, so a download that breaks off keeps what it
+    brought. Only a whole export counts as a sync. See the table above.
+    """
+    now = datetime.now(timezone.utc)
+    added = skipped = 0
+    unreadable = set()
+    claim = None
+    days = set()
+    oldest = newest = None
+    batch = []
+    client = None
     try:
+        if not ABUSECH_API_KEY:
+            raise ValueError("ABUSECH_API_KEY is not set")
+        claim = claim_download(conn, "urlhaus", URLHAUS_MIN_INTERVAL)
+        if not claim:
+            logger.info("urlhaus: read less than 5 minutes ago, skipping")
+            return
+        last = get_last_read(conn, "urlhaus")
+        waiting = last.get("held", {})  # Each id with its reach. No release wrote it in another form.
+        missing = set(waiting)
         client = URLhausClient(api_key=ABUSECH_API_KEY)
-        iocs = await client.get_recent(limit=URLHAUS_WINDOW)
-        gap = _window_missed_some(conn, "urlhaus", iocs, URLHAUS_WINDOW, URLHAUS_REACH)
-        added = 0
-        for ioc in iocs:
-            upsert_ioc(conn, **ioc)
-            added += 1
-        conn.commit()
-        _record_sync(conn, "urlhaus", added, started, gap)
+        async with asyncio.timeout(URLHAUS_TIMEOUT), aclosing(client.stream_recent()) as rows:
+            async for ioc in rows:
+                if isinstance(ioc, str):
+                    skipped += 1
+                    if skipped > URLHAUS_MAX_UNREADABLE:
+                        raise ValueError(f"More than {URLHAUS_MAX_UNREADABLE} rows in the URLhaus export could not be read")
+                    unreadable.add(ioc)
+                    continue
+                if missing:
+                    missing.discard(json.loads(ioc["raw_json"])["id"])
+                when = parse_time(ioc["first_seen"])
+                # A strange date, past or future, says nothing about this file.
+                if now - URLHAUS_MAX_AGE <= when <= now + timedelta(minutes=5):
+                    days.add(when.date())
+                    oldest = min(oldest or when, when)
+                    newest = max(newest or when, when)
+                batch.append(ioc)
+                if len(batch) >= URLHAUS_BATCH:
+                    added += _store_iocs(conn, batch, claim)
+                    batch = []
+        added += _store_iocs(conn, batch, claim)
+        if skipped * 100 > added:
+            raise ValueError(f"{skipped} of {added + skipped} rows in the URLhaus export could not be read")
+        # Days and not the oldest date: one strange row must not make a cut file look whole.
+        if len(days) < URLHAUS_MIN_DAYS:
+            raise ValueError(f"URLhaus export is cut short: it covers {len(days)} days, not about 30")
+        if now - newest > SYNC_MAX_AGE:
+            raise ValueError("URLhaus export has no URL from the last 24 hours")
+
+        newest = min(newest, now)  # The file can be hours old.
+        new = unreadable - missing - set(last.get("settled", []))
+        new -= _stored_ids(conn, new, now - URLHAUS_MAX_AGE)
+        gone = missing - unreadable
+        if last.get("covers") and newest < parse_time(last["covers"]):
+            # A held row that is not in this file can be newer than the file, so it stays held.
+            # A newer file looks older if its newest rows are unreadable, so those are held too.
+            read = {**last, "held": {**{i: waiting[i] for i in sorted(gone)}, **dict.fromkeys(sorted(new), last["covers"])},
+                    "settled": sorted({*last["settled"], *(unreadable - new)})}
+            note = f"Skipped {skipped} unreadable rows, {len(new)} of them new" if unreadable else None
+            if not update_feed_sync(conn, "urlhaus", added, status="partial" if read["held"] else "ok",
+                                    error=note, complete=False, claim=claim, read=read):
+                raise Overtaken
+            logger.info("urlhaus: upserted %d IOCs from a file older than the last one", added)
+            return
+        # 0.5.0, run again after a rollback, leaves only last_success.
+        before = parse_time(last.get("covers") or get_last_success(conn, "urlhaus"))
+        gap = bool(before and oldest > before)
+        if any(oldest > parse_time(waiting[i]) for i in gone):
+            gap = True
+        reach = before if before and oldest <= before else oldest + timedelta(days=1)
+        notes = [GAP] if gap else []
+        if unreadable:
+            notes.append(f"Skipped {skipped} unreadable rows, {len(new)} of them new")
+            logger.warning("urlhaus: %s", notes[-1])
+        covered = before if new else newest
+        recorded = update_feed_sync(
+            conn, "urlhaus", added, status="partial" if gap or new else "ok",
+            error="; ".join(notes) or None, started=covered and covered.isoformat(), complete=bool(covered),
+            gap=gap, claim=claim,
+            read={"covers": newest.isoformat(), "held": dict.fromkeys(sorted(new), reach.isoformat()),
+                  "settled": sorted(unreadable - new)},
+        )
+        if not recorded:
+            raise Overtaken
         logger.info("urlhaus: upserted %d IOCs", added)
-        await client.close()
+    except Overtaken:
+        logger.warning("urlhaus: a newer download has started, so this one does not count")
     except Exception as e:
-        logger.error("urlhaus poll failed: %s", e)
-        update_feed_sync(conn, "urlhaus", 0, status="error", error=str(e))
+        reason = str(e) or type(e).__name__  # A timeout has no text.
+        logger.error("urlhaus poll failed: %s", reason)
+        try:
+            update_feed_sync(conn, "urlhaus", added, status="error", error=reason, claim=claim)
+        except sqlite3.OperationalError as locked:  # The other feeds still get their turn.
+            logger.error("urlhaus: could not record the failure: %s", locked)
+    finally:
+        if client:
+            await client.close()
 
 
 async def poll_malwarebazaar(conn):

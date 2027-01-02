@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -27,9 +28,37 @@ for _name in ("MCP_THREATINTEL_AUTH_TOKEN", "MCP_AUTH_REQUIRED", "MCP_TRANSPORT"
 os.environ["MCP_AUTH_TOKEN"] = "test-token-not-a-secret"
 
 
+URLHAUS_HEADER = (
+    "################################################################\r\n"
+    "# abuse.ch URLhaus Database Dump (CSV - recent URLs only)      #\r\n"
+    "################################################################\r\n"
+    "#\r\n"
+    "# id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter\r\n"
+)
+
+
+def urlhaus_row(n, url, age_days):
+    added = datetime.now(timezone.utc) - timedelta(days=age_days)
+    return (
+        f'"{n}","{added:%Y-%m-%d %H:%M:%S}","{url}","online","None","malware_download",'
+        f'"elf,Mozi","https://urlhaus.abuse.ch/url/{n}/","someone"\r\n'
+    )
+
+
+def urlhaus_rows(count=61, newest_days=0.0, oldest_days=30.0):
+    """Synthetic export rows, newest first, spread evenly over the span."""
+    step = (oldest_days - newest_days) / max(count - 1, 1)
+    return [urlhaus_row(n, f"http://h{n}.example/a,b", newest_days + n * step) for n in range(count)]
+
+
+def urlhaus_export(extra="", **span):
+    return (URLHAUS_HEADER + extra + "".join(urlhaus_rows(**span))).encode()
+
+
 @pytest.fixture()
 def upstream(monkeypatch):
     """Route every client through ``state["handler"]`` and record the requests."""
+    from mcp_threatintel import poller
     from mcp_threatintel.clients.base import BaseClient
 
     state = {"requests": []}
@@ -47,4 +76,6 @@ def upstream(monkeypatch):
 
     monkeypatch.setattr(BaseClient, "__init__", init)
     monkeypatch.setenv("OTX_API_KEY", "k")
+    monkeypatch.setattr(poller, "ABUSECH_API_KEY", "k")
+    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(0))
     return state
