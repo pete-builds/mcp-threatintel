@@ -99,14 +99,14 @@ def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
     return len(iocs)
 
 
-def _stored_ids(conn, ids: set[str]) -> set[str]:
-    """Which of these URLhaus ids an earlier read, or this one, has stored whole."""
+def _stored_ids(conn, ids: set[str], since: datetime) -> set[str]:
+    """Which of these URLhaus ids a read has stored whole, with a date after ``since``."""
     if not ids:
         return set()
     found = conn.execute(
         "SELECT id FROM (SELECT CASE WHEN json_valid(raw_json) THEN CAST(json_extract(raw_json, '$.id') AS TEXT) END AS id"
-        f" FROM iocs WHERE source = 'urlhaus') WHERE id IN ({','.join('?' * len(ids))})",
-        sorted(ids),
+        f" FROM iocs WHERE source = 'urlhaus' AND first_seen >= ?) WHERE id IN ({','.join('?' * len(ids))})",
+        (since.isoformat(), *sorted(ids)),
     )
     return {row[0] for row in found}
 
@@ -160,7 +160,7 @@ async def poll_urlhaus(conn):
             logger.info("urlhaus: read less than 5 minutes ago, skipping")
             return
         last = get_last_read(conn, "urlhaus")
-        waiting = last.get("held", {})  # Each id with its reach.
+        waiting = last.get("held", {})  # Each id with its reach. No release wrote it in another form.
         missing = set(waiting)
         client = URLhausClient(api_key=ABUSECH_API_KEY)
         async with asyncio.timeout(URLHAUS_TIMEOUT), aclosing(client.stream_recent()) as rows:
@@ -194,7 +194,7 @@ async def poll_urlhaus(conn):
 
         newest = min(newest, now)  # The file can be hours old.
         new = unreadable - missing - set(last.get("settled", []))
-        new -= _stored_ids(conn, new)
+        new -= _stored_ids(conn, new, now - URLHAUS_MAX_AGE)
         gone = missing - unreadable
         if last.get("covers") and newest < parse_time(last["covers"]):
             # A held row that is not in this file can be newer than the file, so it stays held.
