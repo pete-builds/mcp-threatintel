@@ -12,10 +12,12 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sqlite3
 import time
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
@@ -23,7 +25,7 @@ from dotenv import load_dotenv
 from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, ThreatFoxClient, FeodoClient
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
-from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, get_last_read, set_last_read, clear_pulse_indicators, prune_vulnerabilities
+from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, get_last_read, clear_pulse_indicators, prune_vulnerabilities
 from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
 
 load_dotenv()
@@ -51,6 +53,8 @@ URLHAUS_MAX_AGE = timedelta(days=31)
 URLHAUS_MIN_INTERVAL = timedelta(minutes=5)
 URLHAUS_TIMEOUT = 600
 URLHAUS_BATCH = 2000
+#: More unreadable rows than this, or than 1%, and the export is refused.
+URLHAUS_MAX_UNREADABLE = 2000
 
 #: The most records MalwareBazaar returns in one read.
 BAZAAR_WINDOW = 100
@@ -88,15 +92,38 @@ def _store_iocs(conn, iocs: list[dict]) -> int:
     return len(iocs)
 
 
+# A whole export answers two questions: does it reach back to the last whole
+# read, and what became of the rows that read held? A row is held when it is
+# unreadable for the first time. It can be damaged on the way, and whole next time.
+#
+#   This export                                          Status    Gap   last_success
+#   ---------------------------------------------------  --------  ----  -------------------
+#   does not reach back to the last whole read           partial   yes   this read
+#   has a held row whole, or unreadable again (that is
+#     how abuse.ch publishes it)                         ok        -     this read
+#   lacks a held row, but reaches back to `reach`: the
+#     row was withdrawn                                  ok        -     this read
+#   lacks a held row, and does not reach back that far   partial   yes   this read
+#   has rows to hold                                     partial   -     the read before
+#   is refused, or the download failed                   error     -     does not move
+#   was overtaken by a newer download                    nothing is recorded
+#
+# With several at once, each does its part and "partial" wins. A gap keeps the
+# feed "partial" for 30 days (evidence.coverage), whatever the later reads say.
+# `reach` is the read before the one that held the row, so the row is newer. With
+# no such read, or a gap after it, `reach` is the oldest day of that export.
+
+
 async def poll_urlhaus(conn):
     """Poll URLhaus for every URL added in the last 30 days.
 
     Rows are committed in batches, so a download that breaks off keeps what it
-    brought. Only a whole export counts as a sync.
+    brought. Only a whole export counts as a sync. See the table above.
     """
     now = datetime.now(timezone.utc)
     added = skipped = 0
     unreadable = set()
+    claim = None
     days = set()
     oldest = newest = None
     batch = []
@@ -104,16 +131,23 @@ async def poll_urlhaus(conn):
     try:
         if not ABUSECH_API_KEY:
             raise ValueError("ABUSECH_API_KEY is not set")
-        if not claim_download(conn, "urlhaus", URLHAUS_MIN_INTERVAL):
+        claim = claim_download(conn, "urlhaus", URLHAUS_MIN_INTERVAL)
+        if not claim:
             logger.info("urlhaus: read less than 5 minutes ago, skipping")
             return
+        last = get_last_read(conn, "urlhaus")
+        missing = set(last.get("held", []))
         client = URLhausClient(api_key=ABUSECH_API_KEY)
-        async with asyncio.timeout(URLHAUS_TIMEOUT):
-            async for ioc in client.stream_recent():
+        async with asyncio.timeout(URLHAUS_TIMEOUT), aclosing(client.stream_recent()) as rows:
+            async for ioc in rows:
                 if isinstance(ioc, str):
                     skipped += 1
+                    if skipped > URLHAUS_MAX_UNREADABLE:
+                        raise ValueError(f"More than {URLHAUS_MAX_UNREADABLE} rows in the URLhaus export could not be read")
                     unreadable.add(ioc)
                     continue
+                if missing:
+                    missing.discard(json.loads(ioc["raw_json"])["id"])
                 when = parse_time(ioc["first_seen"])
                 # A strange date, past or future, says nothing about this file.
                 if now - URLHAUS_MAX_AGE <= when <= now + timedelta(days=1):
@@ -133,30 +167,34 @@ async def poll_urlhaus(conn):
         if now - newest > SYNC_MAX_AGE:
             raise ValueError("URLhaus export has no URL from the last 24 hours")
 
-        last = parse_time(get_last_success(conn, "urlhaus"))
-        gap = bool(last and oldest > last)
-        # A row damaged on the way can be whole in the next export, so until then
-        # the covered time moves only to the read before this one. That read's
-        # rows are settled: whole by now, the same again, which is how abuse.ch
-        # publishes them, or gone, which is a gap.
-        previous, known = get_last_read(conn, "urlhaus")
-        new = unreadable - known
-        covered = previous if new else now.isoformat()
+        # 0.5.0, run again after a rollback, leaves only last_success.
+        before = parse_time(last.get("started") or get_last_success(conn, "urlhaus"))
+        gap = bool(before and oldest > before)
+        if missing - unreadable and oldest > parse_time(last["reach"]):
+            gap = True
+        held = unreadable - set(last.get("held", [])) - set(last.get("settled", []))
+        reach = max(before or oldest, oldest + timedelta(days=1))
         notes = [GAP] if gap else []
         if unreadable:
-            notes.append(f"Skipped {skipped} unreadable rows, {len(new)} of them new")
+            notes.append(f"Skipped {skipped} unreadable rows, {len(held)} of them new")
             logger.warning("urlhaus: %s", notes[-1])
-        update_feed_sync(
-            conn, "urlhaus", added, status="partial" if gap or new else "ok",
-            error="; ".join(notes) or None, started=covered, complete=bool(covered), gap=gap,
+        covered = before if held else now
+        recorded = update_feed_sync(
+            conn, "urlhaus", added, status="partial" if gap or held else "ok",
+            error="; ".join(notes) or None, started=covered and covered.isoformat(), complete=bool(covered),
+            gap=gap, claim=claim,
+            read={"started": now.isoformat(), "reach": reach.isoformat(),
+                  "held": sorted(held), "settled": sorted(unreadable - held)},
         )
-        set_last_read(conn, "urlhaus", now.isoformat(), unreadable)
+        if not recorded:
+            logger.warning("urlhaus: a newer download has started, so this one does not count")
+            return
         logger.info("urlhaus: upserted %d IOCs", added)
     except Exception as e:
         reason = str(e) or type(e).__name__  # A timeout has no text.
         logger.error("urlhaus poll failed: %s", reason)
         try:
-            update_feed_sync(conn, "urlhaus", added, status="error", error=reason)
+            update_feed_sync(conn, "urlhaus", added, status="error", error=reason, claim=claim)
         except sqlite3.OperationalError as locked:  # The other feeds still get their turn.
             logger.error("urlhaus: could not record the failure: %s", locked)
     finally:

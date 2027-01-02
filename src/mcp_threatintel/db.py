@@ -35,7 +35,7 @@ def init_db(path: str) -> sqlite3.Connection:
     # Adding a column does not read the rows. Filling it does: the poller's job.
     _add_columns(conn, "iocs", "evidence_id TEXT", "retrieved_at TEXT")
     _add_columns(conn, "pulses", "retrieved_at TEXT")
-    _add_columns(conn, "feed_sync", "last_gap TEXT", "last_request TEXT", "unreadable TEXT")
+    _add_columns(conn, "feed_sync", "last_gap TEXT", "last_request TEXT", "last_read TEXT")
     _add_columns(conn, "pulse_indicators", "evidence_id TEXT")
     conn.commit()
     return conn
@@ -213,7 +213,7 @@ CREATE TABLE IF NOT EXISTS feed_sync (
     window_start TEXT,
     last_gap TEXT,
     last_request TEXT,
-    unreadable TEXT
+    last_read TEXT
 );
 """
 
@@ -394,40 +394,33 @@ def get_last_success(conn: sqlite3.Connection, source: str) -> str:
     return (row["last_success"] if row else None) or ""
 
 
-def claim_download(conn: sqlite3.Connection, source: str, wait: timedelta) -> bool:
-    """Whether a download may start, which also records that it does.
+def claim_download(conn: sqlite3.Connection, source: str, wait: timedelta) -> str | None:
+    """Claim the next download, or return None if the last one is too recent.
 
-    One statement, so two pollers cannot both get a yes. Recorded before the
-    download, so one that kills the process still counts.
+    One statement, so two pollers cannot both get one. Recorded before the
+    download, so one that kills the process still counts. Give the claim to
+    :func:`update_feed_sync`: a download can outlast ``wait``.
     """
     now = datetime.now(timezone.utc)
     claimed = conn.execute(
         "INSERT INTO feed_sync (source, last_sync, last_request, status, error_message)"
         " VALUES (:source, :now, :now, 'error', 'The first read has not finished')"
-        " ON CONFLICT(source) DO UPDATE SET last_request = :now"
+        " ON CONFLICT(source) DO UPDATE SET last_request = :now, last_sync = :now"
         # Another poller may have claimed it just after this one read the clock.
         " WHERE last_request IS NULL OR last_request <= :before OR last_request >= :after",
         {"source": source, "now": now.isoformat(), "before": (now - wait).isoformat(), "after": (now + wait).isoformat()},
     ).rowcount
     conn.commit()
-    return claimed == 1
+    return now.isoformat() if claimed else None
 
 
-def get_last_read(conn: sqlite3.Connection, source: str) -> tuple[str | None, set[str]]:
-    """When the last whole read of this feed began, and the rows it could not understand."""
-    row = conn.execute("SELECT unreadable FROM feed_sync WHERE source = ?", (source,)).fetchone()
-    started, rows = json.loads((row["unreadable"] if row else None) or "[null, []]")
-    return started, set(rows)
+def get_last_read(conn: sqlite3.Connection, source: str) -> dict:
+    """What the last whole read of this feed left behind, as its poller saved it."""
+    row = conn.execute("SELECT last_read FROM feed_sync WHERE source = ?", (source,)).fetchone()
+    return json.loads((row["last_read"] if row else None) or "{}")
 
 
-def set_last_read(conn: sqlite3.Connection, source: str, started: str, rows: set[str]) -> None:
-    conn.execute(
-        "UPDATE feed_sync SET unreadable = ? WHERE source = ?", (json.dumps([started, sorted(rows)]), source)
-    )
-    conn.commit()
-
-
-def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None, gap: bool = False) -> None:
+def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, status: str = "ok", error: str = None, started: str | None = None, complete: bool | None = None, gap: bool = False, claim: str | None = None, read: dict | None = None) -> bool:
     """Record one sync attempt for a feed.
 
     ``last_sync`` is the last attempt. ``last_success`` moves only when the feed
@@ -436,6 +429,8 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
     picked up by the next one. ``complete`` says whether the whole feed was read,
     and defaults to any status but "error". ``gap`` says that records were
     published and can no longer be read. No later sync brings them back.
+    ``read`` is for :func:`get_last_read`. With a ``claim``, nothing is recorded
+    and the answer is False if a newer download has been claimed since.
     """
     if source == "otx":
         total = conn.execute("SELECT COUNT(*) FROM pulses").fetchone()[0]
@@ -447,10 +442,10 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
     if complete is None:
         complete = status != "error"
     success = (started or now) if complete else None
-    conn.execute(
+    recorded = conn.execute(
         """INSERT INTO feed_sync (source, last_sync, records_added, records_total,
-             status, error_message, last_success, last_gap)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             status, error_message, last_success, last_gap, last_read)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(source) DO UPDATE SET
              last_sync = excluded.last_sync,
              records_added = excluded.records_added,
@@ -458,11 +453,15 @@ def update_feed_sync(conn: sqlite3.Connection, source: str, records_added: int, 
              status = excluded.status,
              error_message = excluded.error_message,
              last_success = COALESCE(excluded.last_success, last_success),
-             last_gap = COALESCE(excluded.last_gap, last_gap)
+             last_gap = COALESCE(excluded.last_gap, last_gap),
+             last_read = COALESCE(excluded.last_read, last_read)
+           WHERE ? IS NULL OR last_request = ?
         """,
-        (source, now, records_added, total, status, error, success, now if gap else None),
-    )
+        (source, now, records_added, total, status, error, success, now if gap else None,
+         json.dumps(read) if read else None, claim, claim),
+    ).rowcount
     conn.commit()
+    return recorded == 1
 
 
 #: The search index has a row beside the feeds in ``feed_sync``.

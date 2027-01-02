@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from conftest import URLHAUS_HEADER, urlhaus_export, urlhaus_row, urlhaus_rows
 
-from mcp_threatintel import db, poller, server
+from mcp_threatintel import db, poller, search, server
 from mcp_threatintel.clients import abusech
 from mcp_threatintel.clients.base import BaseClient
 from mcp_threatintel.evidence import coverage, make_evidence_id
@@ -199,6 +199,190 @@ def test_a_new_unreadable_row_every_hour_is_not_a_gap(conn, abuse, monkeypatch):
     assert row["last_success"] > _ago(1.5 / 24)
 
 
+WHOLE_901 = urlhaus_row(901, "http://bad.example/", 29.75)
+NO_ID = '"half a row\r\n'
+
+# The table above poller.poll_urlhaus, row by row: polls as (days ago, extra row)
+# and then the status, whether a gap is on record, and what last_success names.
+READS = {
+    "first read, all whole": ([(1, "")], "ok", False, 1),
+    "first read, one row held": ([(1, _bad(901))], "partial", False, None),
+    "nothing held, and it reaches the last read": ([(29, ""), (0, "")], "ok", False, 0),
+    "nothing held, and it does not": ([(31, ""), (0, "")], "partial", True, 0),
+    "first read held a row, and then an outage": ([(32, _bad(901)), (0, "")], "partial", True, 0),
+    "the held row is whole now": ([(31, ""), (29.5, _bad(901)), (0, WHOLE_901)], "ok", False, 0),
+    "the held row is unreadable again": ([(31, ""), (29.5, _bad(901)), (0, _bad(901))], "ok", False, 0),
+    "the held row stays unreadable": ([(4, ""), (3, _bad(901)), (2, _bad(901)), (1, _bad(901))], "ok", False, 1),
+    "the held row was withdrawn": ([(9, ""), (8, _bad(901)), (1, "")], "ok", False, 1),
+    "the held row was withdrawn after the first read": ([(1, _bad(901)), (0.9, "")], "ok", False, 0.9),
+    "the held row may have left unread": ([(31, ""), (29.5, _bad(901)), (0, "")], "partial", True, 0),
+    "the same after the first read": ([(20, _bad(901)), (0, "")], "partial", True, 0),
+    "the held row was withdrawn after a gap": ([(60, ""), (20, _bad(901)), (19.9, "")], "ok", True, 19.9),
+    "a held row without an id, next day": ([(3, ""), (2, NO_ID), (1, "")], "ok", False, 1),
+    "a held row without an id, after an outage": ([(31, ""), (29.5, NO_ID), (0, WHOLE_901)], "partial", True, 0),
+    "settled, and another row is new": ([(3, ""), (2, _bad(901)), (1, _bad(902))], "partial", False, 2),
+    "a failed export changes nothing that is held": ([(3, ""), (2, _bad(901)), (1, None)], "error", False, 3),
+    "held, failed, whole": ([(31, ""), (29.5, _bad(901)), (1, None), (0, WHOLE_901)], "ok", False, 0),
+    "held, failed, may have left unread": ([(31, ""), (29.5, _bad(901)), (1, None), (0, "")], "partial", True, 0),
+}
+
+
+@pytest.mark.parametrize("polls,status,gap,covered", READS.values(), ids=READS)
+def test_what_each_read_makes_of_the_feed(conn, abuse, monkeypatch, polls, status, gap, covered):
+    for days_ago, extra in polls:
+        # None: two bad rows in 120 are more than 1%, so the export is refused.
+        row = _poll_at(conn, abuse, monkeypatch, days_ago, _bad(950) + _bad(951) if extra is None else extra)
+    assert (row["status"], bool(row["last_gap"])) == (status, gap)
+    if covered is None:
+        assert row["last_success"] is None
+    else:
+        assert _ago(covered + 0.01) < row["last_success"] < _ago(covered - 0.01)
+
+
+def test_a_feed_is_ok_again_after_a_gap(conn, abuse, monkeypatch):
+    _poll_at(conn, abuse, monkeypatch, 32, _bad(901))
+    assert _poll_at(conn, abuse, monkeypatch, 0.1)["last_gap"]
+    assert _poll_at(conn, abuse, monkeypatch, 0)["status"] == "ok"
+    feed = db.get_feed_status(conn)[0]
+    for days, state in ((0, "partial"), (31, "current")):  # The gap counts for 30 days.
+        now = datetime.now(timezone.utc) + timedelta(days=days)
+        assert coverage(["urlhaus"], {"urlhaus": {**feed, "last_success": now.isoformat()}}, now)[0]["state"] == state
+
+
+def test_the_result_of_a_read_is_saved_at_once(tmp_path, abuse):
+    seen = []
+
+    class Watched(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            row = self.execute("SELECT * FROM feed_sync WHERE source = 'urlhaus'").fetchone()
+            seen.append({k: v for k, v in dict(row or {}).items() if k not in ("last_sync", "last_request")})
+
+    path = str(tmp_path / "t.db")
+    db.init_db(path).close()
+    conn = sqlite3.connect(path, factory=Watched)
+    conn.row_factory = sqlite3.Row
+    abuse["answer"] = _send(WHOLE)
+    _poll(conn)
+    abuse["answer"] = _send(urlhaus_export(_bad(900), count=400))
+    seen.clear()
+    _poll(conn)
+    conn.close()
+    assert len({json.dumps(row) for row in seen}) == 2  # Before, and after.
+
+
+@pytest.mark.parametrize("late", [_send(urlhaus_export(count=400)), _send(b"", 500)], ids=["whole", "failed"])
+def test_a_download_that_a_newer_one_overtook_does_not_count(conn, abuse, tmp_path, late):
+    abuse["answer"] = _send(urlhaus_export(count=400))
+    _poll(conn)
+    newer = []
+
+    def answer(handler):
+        abuse["answer"] = _send(urlhaus_export(_bad(900), count=400))
+        other = db.init_db(str(tmp_path / "t.db"))
+        newer.append(_poll(other))
+        other.close()
+        late(handler)
+
+    abuse["answer"] = answer
+    row = _poll(conn)
+    assert newer[0]["status"] == "partial" and row == newer[0]
+
+
+def test_an_export_of_unreadable_rows_is_dropped_early(conn, abuse, monkeypatch):
+    read = []
+
+    async def rows(self):
+        for n in range(20_000):
+            read.append(n)
+            yield str(n)
+
+    monkeypatch.setattr(abusech.URLhausClient, "stream_recent", rows)
+    assert _poll(conn)["status"] == "error"
+    assert len(read) == 2001
+
+
+def test_a_download_that_kills_the_process_is_the_last_attempt(conn, abuse, monkeypatch):
+    abuse["answer"] = _send(WHOLE)
+    _poll(conn)
+    conn.execute("UPDATE feed_sync SET last_sync = ?", (_ago(1),))
+
+    async def killed(self):
+        raise KeyboardInterrupt
+        yield
+
+    monkeypatch.setattr(abusech.URLhausClient, "stream_recent", killed)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(poller.poll_urlhaus(conn))
+    feeds = {f["source"]: f for f in search.feed_status(conn, datetime.now(timezone.utc), {})["coverage"]}
+    assert feeds["urlhaus"]["last_attempt"] > _ago(0.01)
+
+
+# --- The cache of 0.5.0 ---------------------------------------------------
+
+#: What the upsert of 0.5.0 sends, word for word.
+SYNC_0_5_0 = """INSERT INTO feed_sync (source, last_sync, records_added, records_total,
+             status, error_message, last_success, last_gap)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(source) DO UPDATE SET
+             last_sync = excluded.last_sync,
+             records_added = excluded.records_added,
+             records_total = excluded.records_total,
+             status = excluded.status,
+             error_message = excluded.error_message,
+             last_success = COALESCE(excluded.last_success, last_success),
+             last_gap = COALESCE(excluded.last_gap, last_gap)
+        """
+
+
+def _sync_0_5_0(conn, source, days_ago, gap=False):
+    at = _ago(days_ago)
+    conn.execute(SYNC_0_5_0, (source, at, 1, 1, "partial" if gap else "ok", None, at, at if gap else None))
+    conn.commit()
+
+
+def _columns(conn):
+    return [r[1] for r in conn.execute("PRAGMA table_info(feed_sync)")]
+
+
+def test_an_upgrade_from_0_5_0_and_back(tmp_path, abuse):
+    path = str(tmp_path / "live.db")
+    old = sqlite3.connect(path)
+    old.executescript(db.SCHEMA)
+    added = _columns(old)[_columns(old).index("last_gap") + 1:]
+    for column in added:  # 0.5.0 ends at last_gap.
+        old.execute(f"ALTER TABLE feed_sync DROP COLUMN {column}")
+    for source in ("urlhaus", "threatfox"):
+        _sync_0_5_0(old, source, 0.1, gap=True)
+    old.execute("INSERT INTO iocs (indicator, type, source, last_seen, raw_json)"
+                " VALUES ('http://old.example/', 'url', 'urlhaus', ?, '{\"id\": \"5\"}')", (_ago(40),))
+    old.execute("PRAGMA user_version = 3")
+    old.commit()
+    old.close()
+
+    conn = db.init_db(path)
+    db.migrate_cached_rows(conn)
+    abuse["answer"] = _send(WHOLE)
+    row = _poll(conn)
+    assert (row["status"], row["last_gap"]) == ("ok", None)
+    assert _count(conn) == 62 and db.lookup_indicator(conn, "http://old.example/")
+    feeds = {f["source"]: f for f in db.get_feed_status(conn)}
+    assert feeds["threatfox"]["last_gap"]  # Only URLhaus starts again.
+
+    # Back to 0.5.0, which writes and reads only the columns it knows.
+    for source in ("urlhaus", "search_index"):
+        _sync_0_5_0(conn, source, 0)
+    assert conn.execute("SELECT status FROM feed_sync WHERE source = 'urlhaus'").fetchone()[0] == "ok"
+    conn.close()
+
+    # And up again.
+    conn = db.init_db(path)
+    db.migrate_cached_rows(conn)
+    row = _poll(conn)
+    assert (row["status"], row["last_gap"]) == ("ok", None)
+    conn.close()
+
+
 @pytest.mark.parametrize("days,status", [(24, "error"), (25, "ok")])
 def test_an_export_needs_25_days(conn, abuse, days, status):
     abuse["answer"] = _send(urlhaus_export(count=days, oldest_days=days - 1))
@@ -217,7 +401,7 @@ def test_a_cache_from_0_5_0_gets_the_new_columns(tmp_path, abuse):
     conn = db.init_db(path)
     abuse["answer"] = _send(WHOLE)
     row = _poll(conn)
-    assert row["status"] == "ok" and row["last_request"] and row["unreadable"]
+    assert row["status"] == "ok" and row["last_request"] and row["last_read"]
     conn.close()
 
 
@@ -453,7 +637,7 @@ def test_a_claim_made_just_after_this_poller_read_the_clock_counts(conn):
     assert db.claim_download(conn, "urlhaus", wait)
     for ahead, allowed in ((_ago(-1 / 86400), False), (_ago(-1), True)):  # A second. Then a clock set back a day.
         conn.execute("UPDATE feed_sync SET last_request = ?", (ahead,))
-        assert db.claim_download(conn, "urlhaus", wait) is allowed
+        assert bool(db.claim_download(conn, "urlhaus", wait)) is allowed
 
 
 def test_a_missing_key_does_not_start_the_wait(conn, abuse, monkeypatch):

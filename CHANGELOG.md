@@ -19,8 +19,11 @@ is 0.x, a minor bump can carry a breaking change, and this file says so first.
 - Each hourly poll downloads the whole URLhaus export: about 58 MB in December
   2026, or 1.4 GB a day. abuse.ch allows one download every 5 minutes, and the
   poller never goes above that, restarts included.
-- A row of the export that cannot be read makes the feed `partial`, until an
-  export has it whole or shows it unreadable a second time.
+- A row of the export that cannot be read makes the feed `partial`, until a later
+  export settles it: the row is whole, unreadable a second time, or withdrawn. If
+  it may have left the export unread, the feed stays `partial` for 30 days. An
+  export with more than 2,000 such rows, or more than 1%, is a failed sync.
+- `last_attempt` of URLhaus is the start of a download until that download ends.
 - The URLhaus records that `get_evidence` returns no longer have `host`,
   `blacklists` and `larted`. The export does not contain them.
 - The first poll after this upgrade reads URLhaus from the start, so the feed is
