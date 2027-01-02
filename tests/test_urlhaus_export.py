@@ -336,6 +336,30 @@ def test_an_older_file_changes_nothing_that_is_recorded(conn, abuse, monkeypatch
     assert bool(_poll_at(conn, abuse, monkeypatch, 0)["last_gap"]) is gap
 
 
+def test_a_held_row_that_an_older_file_has_whole_is_settled(conn, abuse, monkeypatch):
+    _poll_at(conn, abuse, monkeypatch, 31)
+    _poll_at(conn, abuse, monkeypatch, 29.5, _bad(901))
+    assert _poll_at(conn, abuse, monkeypatch, 29.5, WHOLE_901, file_age=0.8)["status"] == "ok"
+    row = _poll_at(conn, abuse, monkeypatch, 0)  # The poller was down until now.
+    assert (row["status"], row["last_gap"]) == ("ok", None)
+
+
+@pytest.mark.parametrize("before,waiting", [("", []), (_bad(901), ["901"])])
+def test_a_new_unreadable_row_in_a_file_that_looks_older_is_held(conn, abuse, monkeypatch, before, waiting):
+    """The newest URL was withdrawn, and the one after it came damaged."""
+    _poll_at(conn, abuse, monkeypatch, 31)
+    first = _poll_at(conn, abuse, monkeypatch, 1, before)
+    last = db.get_last_read(conn, "urlhaus")
+    row = _poll_at(conn, abuse, monkeypatch, 0.9, _bad(902), file_age=0.2)
+    assert (row["status"], row["last_success"]) == ("partial", first["last_success"])
+    read = db.get_last_read(conn, "urlhaus")
+    assert read["held"] == [*waiting, "902"] and read["covers"] == last["covers"]
+    assert read["reach"] == (last["reach"] if waiting else last["covers"])
+    # Unreadable again: that is how abuse.ch publishes it.
+    row = _poll_at(conn, abuse, monkeypatch, 0.8, before + _bad(902), count=400, file_age=0.3)
+    assert row["status"] == "ok" and not db.get_last_read(conn, "urlhaus")["held"]
+
+
 def test_a_url_dated_ahead_does_not_move_the_covered_time_ahead(conn, abuse):
     abuse["answer"] = _send(urlhaus_export(urlhaus_row(900, "http://evil.example/x", -0.5)))
     assert _poll(conn)["last_success"] <= _ago(0)

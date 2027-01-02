@@ -112,7 +112,9 @@ def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
 #     row was withdrawn                                  ok        -     its newest URL
 #   lacks a held row, and does not reach back that far   partial   yes   its newest URL
 #   has rows to hold                                     partial   -     as the read before it
-#   is older than the last whole read                    as it was -     does not move
+#   is older than the last whole read: settles a held
+#     row that it has, holds its new unreadable rows       ok        -     does not move
+#     and has or leaves held rows                          partial   -     does not move
 #   is refused, or the download failed                   error     -     does not move
 #   was overtaken by a newer download                    nothing more is stored
 #
@@ -176,10 +178,17 @@ async def poll_urlhaus(conn):
             raise ValueError("URLhaus export has no URL from the last 24 hours")
 
         newest = min(newest, now)  # The file can be hours old.
+        held = unreadable - set(last.get("held", [])) - set(last.get("settled", []))
         if last.get("covers") and newest < parse_time(last["covers"]):
-            # A row that is not in this file can be newer than the file.
-            if not update_feed_sync(conn, "urlhaus", added, status="partial" if last["held"] else "ok",
-                                    complete=False, claim=claim):
+            # A held row that is not in this file can be newer than the file, so it stays held.
+            # A newer file looks older if its newest rows are unreadable, so those are held too.
+            waiting = missing - unreadable
+            read = {**last, "held": sorted(held | waiting), "settled": sorted({*last["settled"], *(unreadable - held)})}
+            if held and not waiting:
+                read["reach"] = last["covers"]
+            note = f"Skipped {skipped} unreadable rows, {len(held)} of them new" if unreadable else None
+            if not update_feed_sync(conn, "urlhaus", added, status="partial" if read["held"] else "ok",
+                                    error=note, complete=False, claim=claim, read=read):
                 raise Overtaken
             logger.info("urlhaus: upserted %d IOCs from a file older than the last one", added)
             return
@@ -188,7 +197,6 @@ async def poll_urlhaus(conn):
         gap = bool(before and oldest > before)
         if missing - unreadable and oldest > parse_time(last["reach"]):
             gap = True
-        held = unreadable - set(last.get("held", [])) - set(last.get("settled", []))
         reach = before if before and oldest <= before else oldest + timedelta(days=1)
         notes = [GAP] if gap else []
         if unreadable:
