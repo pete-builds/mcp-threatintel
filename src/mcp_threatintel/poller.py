@@ -112,6 +112,7 @@ def _store_iocs(conn, iocs: list[dict], claim: str) -> int:
 #     row was withdrawn                                  ok        -     its newest URL
 #   lacks a held row, and does not reach back that far   partial   yes   its newest URL
 #   has rows to hold                                     partial   -     as the read before it
+#   is older than the last whole read                    as it was -     does not move
 #   is refused, or the download failed                   error     -     does not move
 #   was overtaken by a newer download                    nothing more is stored
 #
@@ -174,6 +175,14 @@ async def poll_urlhaus(conn):
         if now - newest > SYNC_MAX_AGE:
             raise ValueError("URLhaus export has no URL from the last 24 hours")
 
+        newest = min(newest, now)  # The file can be hours old.
+        if last.get("covers") and newest < parse_time(last["covers"]):
+            # A row that is not in this file can be newer than the file.
+            if not update_feed_sync(conn, "urlhaus", added, status="partial" if last["held"] else "ok",
+                                    complete=False, claim=claim):
+                raise Overtaken
+            logger.info("urlhaus: upserted %d IOCs from a file older than the last one", added)
+            return
         # 0.5.0, run again after a rollback, leaves only last_success.
         before = parse_time(last.get("covers") or get_last_success(conn, "urlhaus"))
         gap = bool(before and oldest > before)
@@ -185,14 +194,12 @@ async def poll_urlhaus(conn):
         if unreadable:
             notes.append(f"Skipped {skipped} unreadable rows, {len(held)} of them new")
             logger.warning("urlhaus: %s", notes[-1])
-        newest = min(newest, now)  # The file can be hours old.
         covered = before if held else newest
         recorded = update_feed_sync(
             conn, "urlhaus", added, status="partial" if gap or held else "ok",
             error="; ".join(notes) or None, started=covered and covered.isoformat(), complete=bool(covered),
             gap=gap, claim=claim,
-            # An older file takes nothing away from what earlier reads covered.
-            read={"covers": max(newest, before or newest).isoformat(), "reach": reach.isoformat(),
+            read={"covers": newest.isoformat(), "reach": reach.isoformat(),
                   "held": sorted(held), "settled": sorted(unreadable - held)},
         )
         if not recorded:

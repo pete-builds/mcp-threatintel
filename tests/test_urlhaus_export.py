@@ -159,8 +159,8 @@ def _bad(n, status="online"):
     return urlhaus_row(n, "http://bad.example/", 10).replace("online", status).replace('"someone"', '"some"one"')
 
 
-def _poll_at(conn, abuse, monkeypatch, days_ago, extra="", count=120):
-    """Poll as if it were ``days_ago``, with the export of that time."""
+def _poll_at(conn, abuse, monkeypatch, days_ago, extra="", count=120, file_age=0.0):
+    """Poll as if it were ``days_ago``, with the export of ``file_age`` days before."""
 
     class Then(datetime):
         @classmethod
@@ -168,7 +168,9 @@ def _poll_at(conn, abuse, monkeypatch, days_ago, extra="", count=120):
             return datetime.now(tz) - timedelta(days=days_ago)
 
     monkeypatch.setattr(poller, "datetime", Then)
-    abuse["answer"] = _send(urlhaus_export(extra, count=count, newest_days=days_ago, oldest_days=days_ago + 30))
+    abuse["answer"] = _send(
+        urlhaus_export(extra, count=count, newest_days=days_ago + file_age, oldest_days=days_ago + file_age + 30)
+    )
     return _poll(conn)
 
 
@@ -322,14 +324,16 @@ def test_an_old_file_covers_only_up_to_its_newest_url(conn, abuse):
     assert row["status"] == "ok" and _ago(20.1 / 24) < row["last_success"] < _ago(19.9 / 24)
 
 
-def test_an_older_file_does_not_shorten_what_is_covered(conn, abuse):
-    """The next read measures its gap from here."""
-    abuse["answer"] = _send(WHOLE)
-    _poll(conn)
-    covers = db.get_last_read(conn, "urlhaus")["covers"]
-    abuse["answer"] = _send(urlhaus_export(newest_days=20 / 24))
-    assert _poll(conn)["status"] == "ok"
-    assert db.get_last_read(conn, "urlhaus")["covers"] == covers
+@pytest.mark.parametrize("held,status,gap", [("", "ok", False), (_bad(901), "partial", True)])
+def test_an_older_file_changes_nothing_that_is_recorded(conn, abuse, monkeypatch, held, status, gap):
+    """It ends before the held row, and an outage follows."""
+    _poll_at(conn, abuse, monkeypatch, 31)
+    first = _poll_at(conn, abuse, monkeypatch, 29.5, held)
+    read = db.get_last_read(conn, "urlhaus")
+    older = _poll_at(conn, abuse, monkeypatch, 29.5, file_age=0.8)
+    assert (older["status"], older["last_success"]) == (status, first["last_success"])
+    assert db.get_last_read(conn, "urlhaus") == read
+    assert bool(_poll_at(conn, abuse, monkeypatch, 0)["last_gap"]) is gap
 
 
 def test_a_url_dated_ahead_does_not_move_the_covered_time_ahead(conn, abuse):
