@@ -4,6 +4,26 @@ Notable changes to mcp-threatintel. Versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version
 is 0.x, a minor bump can carry a breaking change, and this file says so first.
 
+## Unreleased
+
+### Fixed
+
+- MalwareBazaar is read from its 48-hour export, not from its latest 100 samples,
+  so no sample is missed between polls or in an outage of up to about 47 hours. A
+  longer outage makes the feed `partial` for 30 days. An export that is cut short
+  or unreadable is a failed sync, and the next whole one makes up for it.
+
+### Changed
+
+- A row of the MalwareBazaar export that cannot be read makes the feed `partial`
+  until a later export has it whole. If the row leaves the export unread, that is
+  a gap like a long outage.
+- `last_success` of MalwareBazaar is the date of the newest sample that was read.
+- The export has no tags, file size or `last_seen`. New MalwareBazaar records do
+  not have them, and samples cached before keep their tags.
+- The abuse.ch key is in the export's URL. It stays out of logs, error text,
+  cached records and tool answers, as it does for URLhaus.
+
 ## 0.6.0 (2027-01-02)
 
 Upgrade both containers together: `docker compose pull && docker compose up -d`.

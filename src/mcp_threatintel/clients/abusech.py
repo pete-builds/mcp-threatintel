@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from urllib.parse import quote
 
 import httpx
@@ -48,7 +48,7 @@ def _records(data, key: str, feed: str) -> list[dict]:
     return records
 
 
-#: The export was about 58 MB in December 2026.
+#: The URLhaus export was about 58 MB in December 2026.
 EXPORT_MAX_BYTES = 256 * 1024 * 1024
 EXPORT_MAX_LINE = 64 * 1024
 EXPORT_COLUMNS = {"id", "dateadded", "url", "threat", "tags"}
@@ -61,55 +61,60 @@ class URLhausClient(BaseClient):
         super().__init__("https://urlhaus-api.abuse.ch", rate_limit=1.0)
         self._api_key = api_key
 
-    async def stream_recent(self) -> AsyncIterator[dict | str]:
-        """Every URL added in the last 30 days, one at a time.
-
-        An unreadable row comes as text that names it, the same in every export.
-
-        The URL holds the key, and httpx repeats the URL in its errors. So no
-        httpx error leaves this method, not even as the cause of another one.
-        Redirects are not followed: the key goes to this host only.
-        """
-        url = f"{self.base_url}/v2/files/exports/{quote(self._api_key, safe='')}/recent.csv"
-        failure = None
-        try:
-            async with self._client.stream("GET", url, follow_redirects=False) as resp:
-                if resp.status_code != 200:
-                    raise FeedError(f"URLhaus export: HTTP {resp.status_code}")
-                async for ioc in _read_export(resp):
-                    yield ioc
-        except httpx.HTTPError as exc:
-            failure = self.failure_reason(exc)
-        if failure:
-            raise FeedError(f"URLhaus export: {failure}")
+    def stream_recent(self) -> AsyncIterator[dict | str]:
+        """Every URL added in the last 30 days, one at a time."""
+        return _stream_export(self, "URLhaus", EXPORT_COLUMNS, EXPORT_MAX_BYTES, _export_row)
 
 
-async def _read_export(resp: httpx.Response) -> AsyncIterator[dict | str]:
+async def _stream_export(client, feed: str, needed: set[str], max_bytes: int, read_row: Callable) -> AsyncIterator:
+    """What ``read_row`` makes of each row of the feed's recent.csv, one at a time.
+
+    An unreadable row comes as text that names it, the same in every export.
+
+    The URL holds the key, and httpx repeats the URL in its errors. So no
+    httpx error leaves this function, not even as the cause of another one.
+    Redirects are not followed: the key goes to this host only.
+    """
+    url = f"{client.base_url}/v2/files/exports/{quote(client._api_key, safe='')}/recent.csv"
+    failure = None
+    try:
+        async with client._client.stream("GET", url, follow_redirects=False) as resp:
+            if resp.status_code != 200:
+                raise FeedError(f"{feed} export: HTTP {resp.status_code}")
+            async for row in _read_export(resp, feed, needed, max_bytes, read_row):
+                yield row
+    except httpx.HTTPError as exc:
+        failure = client.failure_reason(exc)
+    if failure:
+        raise FeedError(f"{feed} export: {failure}")
+
+
+async def _read_export(resp: httpx.Response, feed: str, needed: set[str], max_bytes: int, read_row: Callable) -> AsyncIterator:
     columns: list[str] = []
     size = 0
     tail = b""
     async for chunk in resp.aiter_bytes():
         size += len(chunk)
         *lines, tail = (tail + chunk).split(b"\n")
-        if size > EXPORT_MAX_BYTES or max(map(len, (*lines, tail))) > EXPORT_MAX_LINE:
-            raise FeedError("URLhaus export is larger than expected")
+        if size > max_bytes or max(map(len, (*lines, tail))) > EXPORT_MAX_LINE:
+            raise FeedError(f"{feed} export is larger than expected")
         for line in lines:
             if line.startswith(b"#") or not columns:
                 # The column names are in a comment line.
                 text = line.decode("utf-8", "replace").strip("# \r")
                 names = [name.strip(' "') for name in text.split(",")]
-                if EXPORT_COLUMNS <= set(names):
+                if needed <= set(names):
                     columns = names
                 elif text and not line.startswith(b"#"):
-                    raise FeedError("URLhaus export has no column names this code knows")
+                    raise FeedError(f"{feed} export has no column names this code knows")
             elif line.strip():
-                yield _export_row(columns, line) or _row_name(line)
+                yield read_row(columns, line) or _row_name(line)
     if not columns:
-        raise FeedError("URLhaus export has no column names this code knows")
+        raise FeedError(f"{feed} export has no column names this code knows")
     if tail.strip() and not tail.startswith(b"#"):
-        last = _export_row(columns, tail)
+        last = read_row(columns, tail)
         if last is None:
-            raise FeedError("URLhaus export ends in the middle of a row")
+            raise FeedError(f"{feed} export ends in the middle of a row")
         yield last
 
 
@@ -123,15 +128,22 @@ def _row_name(line: bytes) -> str:
     return hashlib.sha256(line).hexdigest()[:16]
 
 
-def _export_row(columns: list[str], line: bytes) -> dict | None:
-    """One line of the export, or None if it is malformed."""
+def _fields(columns: list[str], line: bytes) -> dict | None:
+    """The values of one line by column name, or None if it is malformed."""
     try:
-        (values,) = csv.reader([line.decode().rstrip("\r")], strict=True)
+        (values,) = csv.reader([line.decode().rstrip("\r")], strict=True, skipinitialspace=True)
     except (csv.Error, ValueError):  # ValueError covers text that is not UTF-8.
         return None
     if len(values) != len(columns):
         return None
-    row = {k: None if v in ("", "None") else v for k, v in zip(columns, values)}
+    return {k: None if v in ("", "None", "n/a") else v for k, v in zip(columns, values)}
+
+
+def _export_row(columns: list[str], line: bytes) -> dict | None:
+    """One line of the URLhaus export, or None if it is malformed."""
+    row = _fields(columns, line)
+    if row is None:
+        return None
     added = (row.pop("dateadded") or "").removesuffix(" UTC")
     if not (row["id"] or "").isdigit() or not row["url"] or not parse_time(added):
         return None
@@ -153,39 +165,49 @@ def _export_row(columns: list[str], line: bytes) -> dict | None:
     }
 
 
+#: The export has 48 hours of samples: about 1,500 rows, under 1 MB, in November 2026.
+BAZAAR_MAX_BYTES = 16 * 1024 * 1024
+BAZAAR_HASHES = {"sha256_hash": 64, "md5_hash": 32, "sha1_hash": 40}
+BAZAAR_COLUMNS = {"first_seen_utc", "file_type_guess", "signature", *BAZAAR_HASHES}
+
+
 class MalwareBazaarClient(BaseClient):
     """MalwareBazaar: malware sample database."""
 
     def __init__(self, api_key: str = ""):
-        super().__init__(
-            "https://mb-api.abuse.ch",
-            headers=_abusech_headers(api_key),
-            rate_limit=1.0,
-        )
+        super().__init__("https://mb-api.abuse.ch", rate_limit=1.0)
+        self._api_key = api_key
 
-    async def get_recent(self, limit: int = 100) -> list[dict]:
-        """Get recent malware samples."""
-        data = await self.post("/api/v1/", data={"query": "get_recent", "selector": str(limit)})
-        samples = _records(data, "data", "MalwareBazaar")
-        logger.info("malwarebazaar: fetched %d recent samples", len(samples))
-        results = []
-        for s in samples:
-            for hash_type in ["sha256_hash", "md5_hash", "sha1_hash"]:
-                h = s.get(hash_type)
-                if h:
-                    results.append({
-                        "indicator": h,
-                        "type": f"hash_{hash_type.replace('_hash', '')}",
-                        "source": "malwarebazaar",
-                        "first_seen": s.get("first_seen"),
-                        "last_seen": s.get("last_seen"),
-                        "tags": ",".join(s.get("tags", []) or []),
-                        "confidence": None,
-                        "malware_family": s.get("signature", ""),
-                        "threat_type": s.get("file_type", ""),
-                        "raw_json": json.dumps(s),
-                    })
-        return results
+    def stream_recent(self) -> AsyncIterator[list[dict] | str]:
+        """Every sample added in the last 48 hours, each as one IOC per hash."""
+        return _stream_export(self, "MalwareBazaar", BAZAAR_COLUMNS, BAZAAR_MAX_BYTES, _bazaar_row)
+
+
+def _bazaar_row(columns: list[str], line: bytes) -> list[dict] | None:
+    """One line of the MalwareBazaar export, or None if it is malformed."""
+    row = _fields(columns, line)
+    if row is None or not row["sha256_hash"] or not parse_time(row["first_seen_utc"]):
+        return None
+    hashes = {name: row[name] for name in BAZAAR_HASHES if row[name]}
+    if not all(re.fullmatch(f"[0-9a-fA-F]{{{BAZAAR_HASHES[name]}}}", h) for name, h in hashes.items()):
+        return None
+    # Stored under the names the MalwareBazaar API uses, like the records cached before.
+    record = {"first_seen": row.pop("first_seen_utc"), "file_type": row.pop("file_type_guess"), **row}
+    return [
+        {
+            "indicator": h,
+            "type": f"hash_{name.removesuffix('_hash')}",
+            "source": "malwarebazaar",
+            "first_seen": record["first_seen"],
+            "last_seen": None,
+            "tags": None,  # Not in the export. A cached row keeps the tags it has.
+            "confidence": None,
+            "malware_family": record["signature"],
+            "threat_type": record["file_type"],
+            "raw_json": json.dumps(record),
+        }
+        for name, h in hashes.items()
+    ]
 
 
 class ThreatFoxClient(BaseClient):

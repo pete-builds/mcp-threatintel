@@ -13,18 +13,15 @@ import threading
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import URLHAUS_HEADER, urlhaus_export, urlhaus_row, urlhaus_rows
+from conftest import KEY, URLHAUS_HEADER, _drop, _echo, _redirect, _send, urlhaus_export, urlhaus_row, urlhaus_rows
 
 from mcp_threatintel import db, poller, search, server
 from mcp_threatintel.clients import abusech
-from mcp_threatintel.clients.base import BaseClient
 from mcp_threatintel.evidence import coverage, make_evidence_id
 
-KEY = "canary-key-5f1d"
 SRC = Path(__file__).resolve().parent.parent / "src"
 
 
@@ -33,66 +30,6 @@ def conn(tmp_path):
     c = db.init_db(str(tmp_path / "t.db"))
     yield c
     c.close()
-
-
-@pytest.fixture()
-def abuse(monkeypatch):
-    """The stand-in. ``state["answer"]`` writes the reply."""
-    state = {"paths": []}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            state["paths"].append(self.path)
-            try:
-                state["answer"](self)
-            except OSError:
-                pass  # The client hung up, which some tests want.
-
-        def log_message(self, *args):
-            pass
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    state["url"] = f"http://127.0.0.1:{httpd.server_port}"
-    original = BaseClient.__init__
-
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        self.base_url = state["url"]
-
-    monkeypatch.setattr(BaseClient, "__init__", init)
-    monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
-    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(0))
-    yield state
-    httpd.shutdown()
-    httpd.server_close()
-
-
-def _send(body, code=200, declared=None, headers=()):
-    """``declared`` is the Content-Length. 0 sends none, so the end is not marked."""
-
-    def answer(handler):
-        handler.send_response(code)
-        for name, value in headers:
-            handler.send_header(name, value)
-        if declared != 0:
-            handler.send_header("Content-Length", str(declared or len(body)))
-        handler.end_headers()
-        handler.wfile.write(body)
-
-    return answer
-
-
-def _redirect(handler):
-    _send(b"", 302, headers=[("Location", f"{handler.path}?again")])(handler)
-
-
-def _drop(handler):
-    handler.connection.close()
-
-
-def _echo(handler):
-    _send(f"<p>bad key in {handler.path}</p>".encode())(handler)
 
 
 def _poll(conn):
@@ -696,7 +633,7 @@ async def test_a_long_line_inside_one_chunk_is_dropped():
             yield urlhaus_export(urlhaus_row(900, "http://evil.example/" + "x" * 80_000, 1))
 
     with pytest.raises(abusech.FeedError, match="larger"):
-        async for _ in abusech._read_export(Reply()):
+        async for _ in abusech._read_export(Reply(), "URLhaus", abusech.EXPORT_COLUMNS, 10**9, abusech._export_row):
             pass
 
 
@@ -727,7 +664,7 @@ def test_without_a_key_nothing_is_sent(conn, abuse, monkeypatch):
 def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
-    assert poller.URLHAUS_MIN_INTERVAL == timedelta(minutes=5)
+    assert poller.EXPORT_MIN_INTERVAL == timedelta(minutes=5)
     calls = []
 
     async def killed(self):
@@ -748,7 +685,7 @@ def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
 
 
 def test_two_pollers_make_one_download(tmp_path, abuse, monkeypatch):
-    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(minutes=5))
+    monkeypatch.setattr(poller, "EXPORT_MIN_INTERVAL", timedelta(minutes=5))
     abuse["answer"] = _send(WHOLE)
     for n in range(10):  # A race, so more than once.
         path = str(tmp_path / f"race{n}.db")
@@ -779,7 +716,7 @@ def test_a_claim_made_just_after_this_poller_read_the_clock_counts(conn):
 
 
 def test_a_missing_key_does_not_start_the_wait(conn, abuse, monkeypatch):
-    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(minutes=5))
+    monkeypatch.setattr(poller, "EXPORT_MIN_INTERVAL", timedelta(minutes=5))
     monkeypatch.setattr(poller, "ABUSECH_API_KEY", "")
     assert _poll(conn)["status"] == "error"
     monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)

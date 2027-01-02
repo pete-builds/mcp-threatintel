@@ -37,7 +37,7 @@ Severity is a judgment about this project, not a CVSS score. "Reproduced" means 
 | 21 | Low | The release workflow publishes an image but no GitHub Release, so the page showed v0.2.0 as latest | `release.yml` | Fixed after 0.4.0 |
 | 22 | High | A domain or IP serving a listed URL came back empty | Reproduced | Fixed, #64 |
 | 23 | Medium | A LeakCheck refusal sent as HTTP 200 read as nothing found | Reproduced | Fixed, #64 |
-| 24 | Medium | Feeds are read in fixed windows: 1,000 URLs, 100 samples, 1 day. Overflow or an outage left a gap marked `ok` | `poller.py` | ThreatFox fixed, #64. URLhaus and MalwareBazaar open |
+| 24 | Medium | Feeds are read in fixed windows: 1,000 URLs, 100 samples, 1 day. Overflow or an outage left a gap marked `ok` | `poller.py` | ThreatFox fixed, #64. URLhaus fixed, #76. MalwareBazaar fixed after 0.6.0 |
 | 25 | Low | The poller container always showed as unhealthy | It inherited the server's healthcheck | Fixed, #64 |
 | 26 | High | Most OTX pulses were never cached: ATT&CK IDs arrive as text, not objects | 111 of 150 live pulses failed | Fixed in 0.4.2 |
 

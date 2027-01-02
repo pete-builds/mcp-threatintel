@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from conftest import urlhaus_export, urlhaus_row
+from conftest import bazaar_export, bazaar_row, urlhaus_export, urlhaus_row
 
 from mcp_threatintel import db, poller, server
 from mcp_threatintel import evidence as ev
@@ -50,7 +50,6 @@ def _load(conn, upstream, monkeypatch, case):
     """Fill the cache by polling synthetic feeds."""
     monkeypatch.setattr(otx, "PAGE_ATTEMPTS", 1)
     bodies = {
-        "malwarebazaar": lambda r: {"query_status": "ok", "data": r},
         "threatfox": lambda r: {"query_status": "ok", "data": r},
         "feodo": lambda r: r,
         "otx": lambda r: {"results": r, "next": None},
@@ -64,6 +63,9 @@ def _load(conn, upstream, monkeypatch, case):
         if source == "urlhaus":
             listed = [urlhaus_row(900 + n, r["url"], r["age_days"]) for n, r in enumerate(case.get(source, []))]
             return httpx.Response(200, content=urlhaus_export("".join(listed)))
+        if source == "malwarebazaar":
+            listed = [bazaar_row(900 + n, r["age_days"] * 24, r["sha256_hash"]) for n, r in enumerate(case.get(source, []))]
+            return httpx.Response(200, content=bazaar_export("".join(listed)))
         records = [
             _dated(r, n, *dates.get(source, ["first_seen"]))
             for n, r in enumerate(case.get(source, []), 1)

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from conftest import urlhaus_export
+from conftest import bazaar_export, urlhaus_export
 
 from mcp_threatintel import db, poller, server
 from mcp_threatintel import evidence as ev
@@ -66,7 +66,7 @@ def _feeds(request):
         return httpx.Response(200, content=urlhaus_export(newest_days=0.9))
     if "feodo" in path:
         return httpx.Response(200, json=[])
-    return httpx.Response(200, json={"query_status": "no_results"})
+    return httpx.Response(200, content=bazaar_export(newest_hours=21.6))
 
 
 def _wire(client, reply, code=200):
