@@ -26,7 +26,8 @@ from mcp_threatintel.clients.abusech import URLhausClient, MalwareBazaarClient, 
 from mcp_threatintel.clients.otx import OtxClient
 from mcp_threatintel.clients.cisa import CisaClient
 from mcp_threatintel.db import init_db, migrate_cached_rows, normalize_ts, upsert_ioc, upsert_pulse, upsert_pulse_indicator, upsert_vulnerability, update_feed_sync, rebuild_fts, mark_index_behind, get_last_success, get_resume_point, set_resume_point, claim_download, holds_claim, get_last_read, clear_pulse_indicators, prune_vulnerabilities
-from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_time
+from mcp_threatintel.evidence import SYNC_MAX_AGE, parse_record, parse_time
+from mcp_threatintel.indicators import normalize_indicator
 
 load_dotenv()
 
@@ -36,7 +37,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("threatintel.poller")
-# These log request URLs and response headers. The URLhaus export URL holds the key.
+# These log request URLs and response headers. The export URLs hold the key.
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
 
@@ -50,39 +51,36 @@ URLHAUS_MIN_DAYS = 25
 URLHAUS_MAX_AGE = timedelta(days=31)
 #: abuse.ch asks for no more than one download every 5 minutes. The hourly loop
 #: is far below that, but a container that keeps restarting is not.
-URLHAUS_MIN_INTERVAL = timedelta(minutes=5)
+EXPORT_MIN_INTERVAL = timedelta(minutes=5)
 URLHAUS_TIMEOUT = 600
 URLHAUS_BATCH = 2000
 #: More unreadable rows than this, or than 1%, and the export is refused.
 URLHAUS_MAX_UNREADABLE = 2000
 
-#: The most records MalwareBazaar returns in one read.
-BAZAAR_WINDOW = 100
+#: The MalwareBazaar export holds 48 hours. An hour less, because its first and
+#: last samples are not exactly 48 hours apart.
+BAZAAR_SPAN = timedelta(hours=47)
+#: Less than EXPORT_MIN_INTERVAL, so two downloads never overlap.
+BAZAAR_TIMEOUT = 240
+BAZAAR_API_TIMEOUT = 60
 
 #: Bounds one poll of a large subscription. The next poll continues from there.
 OTX_PAGES_PER_POLL = 100
 
 
-def _window_missed_some(conn, source: str, iocs: list[dict], limit: int) -> bool:
-    """Whether a "latest N records" feed published records that this read missed.
-
-    True when the window is full and its oldest record is newer than the last sync.
-    """
-    last = parse_time(get_last_success(conn, source))
-    # MalwareBazaar gives up to three rows, one per hash, for one record.
-    records = {ioc["raw_json"]: parse_time(normalize_ts(ioc["first_seen"])) for ioc in iocs}
-    dates = [when for when in records.values() if when]
-    return bool(last and dates and len(records) >= limit and min(dates) > last)
-
-
 GAP = "The feed published records that one read cannot return, so some were missed"
 
 
-def _record_sync(conn, source: str, added: int, started: str, gap: bool) -> None:
-    note = GAP if gap else None
-    if gap:
+def _record_sync(conn, source: str, added: int, started: str, gap: bool, skipped: int = 0, complete: bool = True) -> None:
+    notes = [GAP] if gap else []
+    if skipped:
+        notes.append(f"Skipped {skipped} unreadable rows")
+    note = "; ".join(notes) or None
+    if note:
         logger.warning("%s: %s", source, note)
-    update_feed_sync(conn, source, added, status="partial" if gap else "ok", error=note, started=started, gap=gap)
+    update_feed_sync(
+        conn, source, added, status="partial" if note else "ok", error=note, started=started, complete=complete, gap=gap
+    )
 
 
 class Overtaken(Exception):
@@ -155,7 +153,7 @@ async def poll_urlhaus(conn):
     try:
         if not ABUSECH_API_KEY:
             raise ValueError("ABUSECH_API_KEY is not set")
-        claim = claim_download(conn, "urlhaus", URLHAUS_MIN_INTERVAL)
+        claim = claim_download(conn, "urlhaus", EXPORT_MIN_INTERVAL)
         if not claim:
             logger.info("urlhaus: read less than 5 minutes ago, skipping")
             return
@@ -242,24 +240,108 @@ async def poll_urlhaus(conn):
             await client.close()
 
 
-async def poll_malwarebazaar(conn):
-    """Poll MalwareBazaar for recent malware samples."""
-    started = datetime.now(timezone.utc).isoformat()
+def _store_sample(conn, ioc: dict, from_api: bool = False) -> None:
+    """Store one hash of a MalwareBazaar sample, and keep what the other source knows.
+
+    The export wins, except for the fields that only the API has.
+    """
+    old = conn.execute(
+        "SELECT last_seen, malware_family, threat_type, raw_json FROM iocs WHERE source = 'malwarebazaar' AND indicator = ?",
+        (normalize_indicator(ioc["indicator"]),),
+    ).fetchone()
+    was = parse_record(old["raw_json"]) if old else {}
+    new = parse_record(ioc["raw_json"])
+    if old and was.get("sha256_hash") == new.get("sha256_hash"):  # Two samples can share an MD5.
+        first, last = (new, was) if from_api else (was, new)
+        merged = {**first, **{k: v for k, v in last.items() if v is not None or k not in first}}
+        if from_api:
+            merged.update({k: new[k] for k in ("last_seen", "tags", "intelligence") if new.get(k)})
+            ioc = {**ioc, "malware_family": old["malware_family"] or ioc["malware_family"],
+                   "threat_type": old["threat_type"] or ioc["threat_type"], "tags": ioc["tags"] or None}
+        seen = [when for when in (old["last_seen"], normalize_ts(ioc["last_seen"])) if parse_time(when)]
+        ioc = {**ioc, "last_seen": max(seen, default=None), "raw_json": json.dumps(merged)}
+    elif was and from_api:
+        return
+    upsert_ioc(conn, **ioc)
+
+
+async def _add_from_api(conn, client: MalwareBazaarClient) -> None:
+    """Add what the export lacks, above all the tags, to the latest samples.
+
+    An extra: if it fails, the export was still read, and the feed stays as it is.
+    """
     try:
-        client = MalwareBazaarClient(api_key=ABUSECH_API_KEY)
-        iocs = await client.get_recent(limit=BAZAAR_WINDOW)
-        gap = _window_missed_some(conn, "malwarebazaar", iocs, BAZAAR_WINDOW)
-        added = 0
+        async with asyncio.timeout(BAZAAR_API_TIMEOUT):
+            iocs = await client.get_recent()
         for ioc in iocs:
-            upsert_ioc(conn, **ioc)
-            added += 1
+            _store_sample(conn, ioc, from_api=True)
         conn.commit()
-        _record_sync(conn, "malwarebazaar", added, started, gap)
-        logger.info("malwarebazaar: upserted %d IOCs", added)
-        await client.close()
     except Exception as e:
-        logger.error("malwarebazaar poll failed: %s", e)
-        update_feed_sync(conn, "malwarebazaar", 0, status="error", error=str(e))
+        conn.rollback()
+        # Only the type: the text of an httpx error can hold a header, and so the key.
+        logger.warning("malwarebazaar: no tags for the latest samples: %s", type(e).__name__)
+
+
+async def poll_malwarebazaar(conn):
+    """Poll MalwareBazaar for every sample added in the last 48 hours.
+
+    An export that does not reach back to the last read leaves a gap if that read
+    is older than the export's span. If it is not, the export is cut short: that is
+    an error, and the next one makes up for it.
+
+    After the first read, an unreadable row keeps ``last_success`` where it is. If a
+    later export has the row whole, all is well. If the row leaves the export
+    unread, that is a gap. The first read sets ``last_success`` in any case, or an
+    outage after it would leave no gap. So an unreadable row in that read is
+    reported while the export lists it, and is no gap when it leaves.
+    """
+    now = datetime.now(timezone.utc)
+    iocs = []
+    dates = []
+    added = skipped = 0
+    client = None
+    try:
+        if not ABUSECH_API_KEY:
+            raise ValueError("ABUSECH_API_KEY is not set")
+        if not claim_download(conn, "malwarebazaar", EXPORT_MIN_INTERVAL):
+            logger.info("malwarebazaar: read less than 5 minutes ago, skipping")
+            return
+        client = MalwareBazaarClient(api_key=ABUSECH_API_KEY)
+        async with asyncio.timeout(BAZAAR_TIMEOUT), aclosing(client.stream_recent()) as rows:
+            async for row in rows:
+                if isinstance(row, str):
+                    skipped += 1
+                    continue
+                iocs.extend(row)
+                when = parse_time(row[0]["first_seen"])
+                # A strange date, past or future, says nothing about this file.
+                if now - timedelta(hours=49) <= when <= now + timedelta(minutes=5):
+                    dates.append(when)
+        for ioc in iocs:
+            _store_sample(conn, ioc)
+        conn.commit()
+        added = len(iocs)
+        if not dates:
+            raise ValueError("MalwareBazaar export has no readable sample from the last 48 hours")
+        last = parse_time(get_last_success(conn, "malwarebazaar"))
+        gap = bool(last and min(dates) > last)
+        if gap and now - last < BAZAAR_SPAN:
+            raise ValueError("MalwareBazaar export is cut short: it does not reach back to the last read")
+        # The file can be older than this poll, and than the file before it.
+        covered = min(max(dates), now)
+        _record_sync(
+            conn, "malwarebazaar", added, max(covered, last or covered).isoformat(), gap, skipped,
+            complete=not skipped or not last,
+        )
+        logger.info("malwarebazaar: upserted %d IOCs", added)
+        await _add_from_api(conn, client)
+    except Exception as e:
+        reason = str(e) or type(e).__name__  # A timeout has no text.
+        logger.error("malwarebazaar poll failed: %s", reason)
+        update_feed_sync(conn, "malwarebazaar", added, status="error", error=reason)
+    finally:
+        if client:
+            await client.close()
 
 
 def _days_to_cover(conn, source: str) -> tuple[int, bool]:

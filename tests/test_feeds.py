@@ -11,7 +11,7 @@ from json import dumps, loads
 
 import httpx
 import pytest
-from conftest import urlhaus_export
+from conftest import bazaar_export, urlhaus_export
 
 from mcp_threatintel import db, poller, poller_health
 from mcp_threatintel.clients import otx
@@ -221,33 +221,30 @@ def test_threatfox_covers_the_days_an_outage_missed(conn, upstream, gap, days):
 
 
 def _bazaar(count, spacing_minutes):
-    now = datetime.now(timezone.utc)
-    return _reply({"query_status": "ok", "data": [
-        {"sha256_hash": f"{n:064x}", "md5_hash": f"{n:032x}", "sha1_hash": f"{n:040x}",
-         "first_seen": (now - timedelta(minutes=n * spacing_minutes)).strftime("%Y-%m-%d %H:%M:%S")}
-        for n in range(count)
-    ]})
+    body = bazaar_export(count=count, oldest_hours=(count - 1) * spacing_minutes / 60)
+    return lambda request: httpx.Response(200, content=body)
 
 
 @pytest.mark.parametrize(
     "poll,source,window,missed",
     [
         (poller.poll_urlhaus, "urlhaus", lambda request: httpx.Response(200, content=urlhaus_export()), False),
-        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(100, 0.1), True),
+        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(1600, 1.8), True),
         (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(100, 1), False),  # Reaches back past the last sync.
-        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(34, 0.1), False),  # 102 rows, 34 records.
+        (poller.poll_malwarebazaar, "malwarebazaar", _bazaar(1600, 1.8), False),  # 1,600 in the 48 hours.
     ],
 )
 def test_a_full_window_that_missed_records_is_partial(conn, upstream, poll, source, window, missed):
     upstream["handler"] = window
     asyncio.run(poll(conn))
     assert _sync(conn, source)["status"] == "ok"  # The first sync has nothing to compare with.
-    hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    db.update_feed_sync(conn, source, 0, started=hour_ago)
+    # Three days ago is further back than the MalwareBazaar export goes.
+    before = (datetime.now(timezone.utc) - timedelta(hours=72 if missed else 1)).isoformat()
+    db.update_feed_sync(conn, source, 0, started=before)
     asyncio.run(poll(conn))
     row = _sync(conn, source)
     assert (row["status"], bool(row["last_gap"])) == (("partial", True) if missed else ("ok", False))
-    assert row["last_success"] > hour_ago
+    assert row["last_success"] > before
 
 
 @pytest.mark.parametrize(

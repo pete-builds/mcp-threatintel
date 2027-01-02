@@ -13,18 +13,15 @@ import threading
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import URLHAUS_HEADER, urlhaus_export, urlhaus_row, urlhaus_rows
+from conftest import KEY, URLHAUS_HEADER, _drop, _echo, _redirect, _send, urlhaus_export, urlhaus_row, urlhaus_rows
 
 from mcp_threatintel import db, poller, search, server
 from mcp_threatintel.clients import abusech
-from mcp_threatintel.clients.base import BaseClient
 from mcp_threatintel.evidence import coverage, make_evidence_id
 
-KEY = "canary-key-5f1d"
 SRC = Path(__file__).resolve().parent.parent / "src"
 
 
@@ -33,66 +30,6 @@ def conn(tmp_path):
     c = db.init_db(str(tmp_path / "t.db"))
     yield c
     c.close()
-
-
-@pytest.fixture()
-def abuse(monkeypatch):
-    """The stand-in. ``state["answer"]`` writes the reply."""
-    state = {"paths": []}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            state["paths"].append(self.path)
-            try:
-                state["answer"](self)
-            except OSError:
-                pass  # The client hung up, which some tests want.
-
-        def log_message(self, *args):
-            pass
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    state["url"] = f"http://127.0.0.1:{httpd.server_port}"
-    original = BaseClient.__init__
-
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        self.base_url = state["url"]
-
-    monkeypatch.setattr(BaseClient, "__init__", init)
-    monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
-    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(0))
-    yield state
-    httpd.shutdown()
-    httpd.server_close()
-
-
-def _send(body, code=200, declared=None, headers=()):
-    """``declared`` is the Content-Length. 0 sends none, so the end is not marked."""
-
-    def answer(handler):
-        handler.send_response(code)
-        for name, value in headers:
-            handler.send_header(name, value)
-        if declared != 0:
-            handler.send_header("Content-Length", str(declared or len(body)))
-        handler.end_headers()
-        handler.wfile.write(body)
-
-    return answer
-
-
-def _redirect(handler):
-    _send(b"", 302, headers=[("Location", f"{handler.path}?again")])(handler)
-
-
-def _drop(handler):
-    handler.connection.close()
-
-
-def _echo(handler):
-    _send(f"<p>bad key in {handler.path}</p>".encode())(handler)
 
 
 def _poll(conn):
@@ -153,6 +90,17 @@ def test_a_few_malformed_rows_are_reported_and_cost_nothing_else(conn, abuse):
     row = _poll(conn)
     assert (row["status"], row["records_added"]) == ("partial", 400)
     assert "Skipped 3" in row["error_message"]
+
+
+def test_a_urlhaus_row_is_read_by_the_rules_of_urlhaus(conn, abuse):
+    """Not by those of MalwareBazaar, which writes "n/a" for nothing and a space after a comma."""
+    named = urlhaus_row(900, "http://named.example/", 1).replace('"elf,Mozi"', '"n/a"').replace('"someone"', '"n/a"')
+    spaced = urlhaus_row(901, "http://spaced.example/", 1).replace('","', '", "')
+    abuse["answer"] = _send(urlhaus_export(named + spaced, count=400))
+    assert "Skipped 1 " in _poll(conn)["error_message"]
+    (row,) = db.lookup_indicator(conn, "http://named.example/")
+    record = json.loads(row["raw_json"])
+    assert (row["tags"], record["tags"], record["reporter"]) == ("n/a", ["n/a"], "n/a")
 
 
 def _bad(n, status="online"):
@@ -347,7 +295,7 @@ def test_a_held_row_that_an_older_file_has_whole_is_settled(conn, abuse, monkeyp
 @pytest.mark.parametrize("before", ["", _bad(901)])
 def test_a_new_unreadable_row_in_a_file_that_looks_older_is_held(conn, abuse, monkeypatch, before):
     """The newest URL was withdrawn, and the one after it came damaged."""
-    _poll_at(conn, abuse, monkeypatch, 31)
+    _poll_at(conn, abuse, monkeypatch, 30.9)  # Not 31: the next export would begin where this one ends.
     first = _poll_at(conn, abuse, monkeypatch, 1, before)
     last = db.get_last_read(conn, "urlhaus")
     row = _poll_at(conn, abuse, monkeypatch, 0.9, _bad(902), file_age=0.2)
@@ -360,7 +308,7 @@ def test_a_new_unreadable_row_in_a_file_that_looks_older_is_held(conn, abuse, mo
 
 def test_each_held_row_has_its_own_reach(conn, abuse, monkeypatch):
     """902 was withdrawn. It was held after a later read than 901, which the last file has whole."""
-    _poll_at(conn, abuse, monkeypatch, 31)
+    _poll_at(conn, abuse, monkeypatch, 30.9)
     _poll_at(conn, abuse, monkeypatch, 1, _bad(901))
     _poll_at(conn, abuse, monkeypatch, 0.9, _bad(902), file_age=0.2)
     row = _poll_at(conn, abuse, monkeypatch, 0, urlhaus_row(901, "http://bad.example/", 2))
@@ -727,7 +675,7 @@ def test_without_a_key_nothing_is_sent(conn, abuse, monkeypatch):
 def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
-    assert poller.URLHAUS_MIN_INTERVAL == timedelta(minutes=5)
+    assert poller.EXPORT_MIN_INTERVAL == timedelta(minutes=5)
     calls = []
 
     async def killed(self):
@@ -748,7 +696,7 @@ def test_the_export_is_not_read_twice_in_five_minutes(conn, abuse, monkeypatch):
 
 
 def test_two_pollers_make_one_download(tmp_path, abuse, monkeypatch):
-    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(minutes=5))
+    monkeypatch.setattr(poller, "EXPORT_MIN_INTERVAL", timedelta(minutes=5))
     abuse["answer"] = _send(WHOLE)
     for n in range(10):  # A race, so more than once.
         path = str(tmp_path / f"race{n}.db")
@@ -779,7 +727,7 @@ def test_a_claim_made_just_after_this_poller_read_the_clock_counts(conn):
 
 
 def test_a_missing_key_does_not_start_the_wait(conn, abuse, monkeypatch):
-    monkeypatch.setattr(poller, "URLHAUS_MIN_INTERVAL", timedelta(minutes=5))
+    monkeypatch.setattr(poller, "EXPORT_MIN_INTERVAL", timedelta(minutes=5))
     monkeypatch.setattr(poller, "ABUSECH_API_KEY", "")
     assert _poll(conn)["status"] == "error"
     monkeypatch.setattr(poller, "ABUSECH_API_KEY", KEY)
